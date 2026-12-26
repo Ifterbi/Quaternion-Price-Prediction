@@ -35,6 +35,11 @@ SEQUENCE_LENGTH: int = 30
 N_FEATURES: int = 4
 """Number of quaternion components per time-step (w, x, y, z)."""
 
+MODEL_TARGET_SUFFIX: str = "_next_close"
+"""Appended to every Keras model name.  Marks models trained to predict the
+next *close*.  Models without it were trained on the next open (or on raw path
+deltas), so their output would be misread and they are refused at load time."""
+
 # ──────────────────────────────────────────────
 # Dual-stream / context settings
 # ──────────────────────────────────────────────
@@ -136,6 +141,46 @@ DATA_CACHE_DIR: str = "cached_data"
 
 VISUALIZATION_DIR: str = "visualizations"
 """Directory for saving plots and charts."""
+
+# ──────────────────────────────────────────────
+# News headlines
+# ──────────────────────────────────────────────
+NEWS_DB_PATH: str = os.path.join(DATA_CACHE_DIR, "news.db")
+"""SQLite database holding the selected Bitcoin headlines."""
+
+NEWS_DATASET_PATH: str = os.path.join(
+    DATA_CACHE_DIR, "coindesk-crypto-news-2020-2025.csv"
+)
+"""Historical headline dataset imported by ``news_fetcher.py``."""
+
+NEWS_TICKER: str = "BTC-USD"
+"""The asset the headlines are about.  Sentiment models only work on this one."""
+
+NEWS_MAX_PER_DAY: int = 20
+"""Most headlines kept per UTC day, spread across news sites."""
+
+# ──────────────────────────────────────────────
+# Headline sentiment (local LLM)
+# ──────────────────────────────────────────────
+OLLAMA_URL: str = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434")
+"""Address of the local Ollama server."""
+
+SENTIMENT_MODEL: str = "qwen3:8b"
+"""Ollama model that rates headlines.  Changing it rescores everything."""
+
+SENTIMENT_WORKERS: int = 4
+"""Headlines sent to Ollama at once."""
+
+SENTIMENT_LABELS_PATH: str = "sentiment_labels.csv"
+"""Hand-labelled headlines used to check the model."""
+
+NEWS_SAFETY_HOURS: int = 5
+"""Headlines stamped this close to midnight UTC count towards the next day,
+because some sites stamp articles up to five hours early."""
+
+SENTIMENT_SHRINKAGE: float = 18.0
+"""Neutral headlines added to each day's average.  This is the ratio of
+headline-to-headline noise to real day-to-day change, measured on 2020 only."""
 
 # Create directories on import so downstream code can write immediately.
 os.makedirs(MODEL_SAVE_DIR, exist_ok=True)

@@ -1,268 +1,71 @@
+import { useMemo } from 'react';
+import { Line } from 'react-chartjs-2';
 import {
-  Chart as ChartJS,
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  BarController,
-  Title,
-  Tooltip,
-  Legend,
-} from 'chart.js';
-import { Chart } from 'react-chartjs-2';
-import zoomPlugin from 'chartjs-plugin-zoom';
+  BASELINE_COLOR, PRICE_COLOR, crosshair, lineStyle, pickOnClick, pickedDay, priceTag, signalZones, timeChartOptions,
+} from '../lib/chart';
+import { formatDate, formatNumber, formatPrice } from '../lib/format';
 
-ChartJS.register(
-  CategoryScale,
-  LinearScale,
-  PointElement,
-  LineElement,
-  BarElement,
-  BarController,
-  Title,
-  Tooltip,
-  Legend,
-  zoomPlugin
-);
+const PLUGINS = [signalZones, crosshair, pickedDay, priceTag];
 
-// Palette for different model predictions
-const CHART_COLORS = [
-  '#7c3aed', // Purple
-  '#f59e0b', // Orange
-  '#22c55e', // Green
-  '#ef4444', // Red
-  '#ec4899', // Pink
-];
+function priceFill({ chart }) {
+  const { ctx, chartArea } = chart;
+  if (!chartArea) return 'transparent';
+  const fill = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+  fill.addColorStop(0, 'rgba(51, 140, 237, 0.38)');
+  fill.addColorStop(1, 'rgba(51, 140, 237, 0)');
+  return fill;
+}
 
-export default function PriceChart({ data, showSignal = true }) {
-  if (!data || !data.dates || !data.actual_prices) return <p>No chart data available</p>;
+// 58000 -> "58,000", 0.0734 -> "0.0734"
+const formatTick = (v) => (Math.abs(v) >= 1000 ? v.toLocaleString('en-GB', { maximumFractionDigits: 0 }) : formatNumber(v));
 
-  let signalValues = [];
-  let signalType = 'residual';
-  let buyThresh = null;
-  let sellThresh = null;
-  let pBuy = [];
-  let pSell = [];
+/**
+ * Closing prices with predictions on top.
+ * `lines` is a list of { name, color, prices }.
+ * With `onPick`, clicking a day reports its index; `picked` marks one.
+ */
+export default function PriceChart({ data, lines = [], showBaseline = false, zones = null, bounds, onBounds, showDates = true, picked, onPick }) {
+  const { dates, actual_prices: prices, ticker, baseline } = data;
 
-  const rawSignals = data.signals;
-  if (Array.isArray(rawSignals)) {
-      signalValues = rawSignals;
-  } else if (rawSignals && rawSignals.type) {
-      signalType = rawSignals.type;
-      signalValues = rawSignals.values || [];
-      if (signalType === 'threshold') {
-          buyThresh = rawSignals.buy_threshold;
-          sellThresh = rawSignals.sell_threshold;
-      } else if (signalType === 'classification') {
-          pBuy = rawSignals.p_buy || [];
-          pSell = rawSignals.p_sell || [];
-      }
-  }
+  const chartData = useMemo(() => ({
+    labels: dates,
+    datasets: [
+      ...lines.map(({ name, color, prices: predicted }) => ({ label: name, data: predicted, ...lineStyle(color) })),
+      ...(showBaseline && baseline
+        ? [{
+            label: baseline.name,
+            data: baseline.predicted_prices,
+            ...lineStyle(BASELINE_COLOR, { borderWidth: 1.5, borderDash: [4, 4] }),
+          }]
+        : []),
+      { label: 'Actual close', data: prices, ...lineStyle(PRICE_COLOR, { fill: 'start', backgroundColor: priceFill, pointHoverBackgroundColor: PRICE_COLOR }) },
+    ],
+  }), [dates, prices, lines, showBaseline, baseline]);
 
-  let paddedSignals = null;
-  let paddedPBuy = null;
-  let paddedPSell = null;
-  if (showSignal && signalValues && signalValues.length > 0) {
-    let trimmedSignals = signalValues;
-    let trimmedPBuy = pBuy;
-    let trimmedPSell = pSell;
-    
-    if (signalValues.length > data.actual_prices.length) {
-        const diff = signalValues.length - data.actual_prices.length;
-        trimmedSignals = signalValues.slice(diff);
-        if (signalType === 'classification') {
-            trimmedPBuy = pBuy.slice(diff);
-            trimmedPSell = pSell.slice(diff);
-        }
-    }
-    
-    const padLen = Math.max(0, data.actual_prices.length - trimmedSignals.length);
-    const padArr = new Array(padLen).fill(null);
-    paddedSignals = padArr.concat(trimmedSignals);
-    if (signalType === 'classification') {
-        paddedPBuy = padArr.concat(trimmedPBuy);
-        paddedPSell = padArr.concat(trimmedPSell);
-    }
-  }
-
-  const datasets = [];
-  const chartDataLength = data.actual_prices.length;
-
-  // Calculate stats for residual highlights if needed
-  let resMean = 0;
-  let resStd = 0;
-  if (signalType === 'residual' && paddedSignals) {
-      const validS = paddedSignals.filter(s => s !== null && s !== undefined);
-      if (validS.length > 0) {
-          resMean = validS.reduce((a, b) => a + b, 0) / validS.length;
-          resStd = Math.sqrt(validS.reduce((a, b) => a + Math.pow(b - resMean, 2), 0) / validS.length);
-      }
-  }
-
-  // Add Vertical Highlight Bar Dataset (this goes first to act as a background)
-  if (paddedSignals) {
-    datasets.push({
-      type: 'bar',
-      label: 'Signal Highlight',
-      data: paddedSignals.map(s => (s !== null && s !== undefined) ? 1 : 0),
-      backgroundColor: paddedSignals.map((s, idx) => {
-        if (s === null || s === undefined) return 'transparent';
-        if (signalType === 'classification') {
-             const pb = paddedPBuy[idx];
-             const ps = paddedPSell[idx];
-             if (pb > ps && pb > 0.4) return 'rgba(34, 197, 94, 0.15)'; // Green
-             if (ps > pb && ps > 0.4) return 'rgba(239, 68, 68, 0.15)'; // Red
-             return 'rgba(234, 179, 8, 0.15)'; // Yellow
-        } else if (signalType === 'threshold') {
-             // Use the same sigmoid logic as the loss function to handle inverted thresholds
-             const buySig = 1 / (1 + Math.exp(-(s - buyThresh) * 10.0));
-             const sellSig = 1 / (1 + Math.exp(-(sellThresh - s) * 10.0));
-             const tradeSig = buySig - sellSig;
-             if (tradeSig > 0.5) return 'rgba(34, 197, 94, 0.15)'; // Green
-             if (tradeSig < -0.5) return 'rgba(239, 68, 68, 0.15)'; // Red
-             return 'rgba(234, 179, 8, 0.15)'; // Yellow
-        } else {
-             if (s > resMean + resStd * 0.5) return 'rgba(34, 197, 94, 0.15)'; // Green
-             if (s < resMean - resStd * 0.5) return 'rgba(239, 68, 68, 0.15)'; // Red
-             return 'rgba(234, 179, 8, 0.15)'; // Yellow
-        }
-      }),
-      borderWidth: 0,
-      yAxisID: 'y_highlight',
-      barPercentage: 1.0,
-      categoryPercentage: 1.0,
-      animation: false,
+  const options = useMemo(() => {
+    const last = prices.at(-1);
+    const shared = timeChartOptions({
+      dates, bounds, onBounds, showDates, formatTick, tagAt: last, formatValue: (v) => formatPrice(v, ticker),
     });
-  }
-
-  datasets.push({
-    label: 'Actual Price',
-    data: data.actual_prices,
-    borderColor: '#00d4ff', // Cyan
-    backgroundColor: '#00d4ff',
-    borderWidth: 2,
-    pointRadius: 0,
-    tension: 0.1,
-    yAxisID: 'y',
-  });
-
-  if (data.model_predictions) {
-    data.model_predictions.forEach((modelData, idx) => {
-      const color = CHART_COLORS[idx % CHART_COLORS.length];
-      datasets.push({
-        label: modelData.name,
-        data: modelData.predicted_prices,
-        borderColor: color,
-        backgroundColor: color,
-        borderWidth: 2,
-        pointRadius: 0,
-        tension: 0.1,
-        yAxisID: 'y',
-      });
-    });
-  }
-
-  // Add Oscillator Signal Dataset if available
-  if (paddedSignals) {
-    datasets.push({
-      label: 'Oscillator Signal',
-      data: paddedSignals,
-      borderColor: 'rgba(245, 158, 11, 0.5)', // Warning/Orange with opacity
-      backgroundColor: 'rgba(245, 158, 11, 0.5)',
-      borderWidth: 1.5,
-      borderDash: [5, 5],
-      pointRadius: 0,
-      tension: 0.1,
-      yAxisID: 'y1', // Secondary axis
-    });
-
-    if (signalType === 'threshold') {
-      datasets.push({
-          label: 'Buy Threshold',
-          data: new Array(chartDataLength).fill(buyThresh),
-          borderColor: 'rgba(34, 197, 94, 0.5)',
-          borderWidth: 1,
-          borderDash: [2, 2],
-          pointRadius: 0,
-          yAxisID: 'y1'
-      });
-      datasets.push({
-          label: 'Sell Threshold',
-          data: new Array(chartDataLength).fill(sellThresh),
-          borderColor: 'rgba(239, 68, 68, 0.5)',
-          borderWidth: 1,
-          borderDash: [2, 2],
-          pointRadius: 0,
-          yAxisID: 'y1'
-      });
-    }
-  }
-
-  const chartData = {
-    labels: data.dates,
-    datasets: datasets,
-  };
-
-  const options = {
-    responsive: true,
-    maintainAspectRatio: false,
-    plugins: {
-      legend: {
-        labels: {
-          color: '#e8edf5',
-        },
+    return {
+      ...shared,
+      onClick: pickOnClick(onPick),
+      plugins: {
+        ...shared.plugins,
+        signalZones: { zones, strip: true },
+        pickedDay: { index: picked },
+        priceTag: { value: last, text: formatTick(last) },
       },
-      tooltip: {
-        mode: 'index',
-        intersect: false,
-      },
-      zoom: {
-        pan: {
-          enabled: true,
-          mode: 'x',
-        },
-        zoom: {
-          wheel: {
-            enabled: true,
-          },
-          pinch: {
-            enabled: true
-          },
-          mode: 'x',
-        }
-      }
-    },
-    scales: {
-      x: {
-        ticks: { color: '#8892a8', maxTicksLimit: 15 },
-        grid: { color: 'rgba(255, 255, 255, 0.04)' }
-      },
-      y: {
-        type: 'linear',
-        display: true,
-        position: 'left',
-        ticks: { color: '#8892a8' },
-        grid: { color: 'rgba(255, 255, 255, 0.04)' }
-      },
-      y1: {
-        type: 'linear',
-        display: showSignal && data.signals && data.signals.length > 0,
-        position: 'right',
-        min: -1.2,
-        max: 1.2,
-        ticks: { color: 'rgba(245, 158, 11, 0.8)' },
-        grid: { drawOnChartArea: false }, 
-      },
-      y_highlight: {
-        type: 'linear',
-        display: false, // Invisible axis
-        position: 'right',
-        min: 0,
-        max: 1,
-      }
-    },
-  };
+    };
+  }, [dates, prices, ticker, bounds, onBounds, zones, showDates, picked, onPick]);
 
-  return <Chart type="line" options={options} data={chartData} />;
+  return (
+    <Line
+      data={chartData}
+      options={options}
+      plugins={PLUGINS}
+      role="img"
+      aria-label={`${ticker} closing price, ${formatDate(dates[bounds.min])} to ${formatDate(dates[bounds.max])}`}
+    />
+  );
 }

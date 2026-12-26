@@ -1,150 +1,145 @@
-import { useState, useEffect } from 'react';
-import axios from 'axios';
+import { useMemo, useState } from 'react';
+import { useOutletContext } from 'react-router-dom';
+import { Check, Plus } from 'lucide-react';
+import AssetView from '../components/AssetView';
 import PriceChart from '../components/PriceChart';
-import MetricCard from '../components/MetricCard';
+import Stats from '../components/Stats';
+import ZoneLegend from '../components/ZoneLegend';
+import useModels, { defaultModel } from '../hooks/useModels';
+import usePredictions from '../hooks/usePredictions';
+import { MODEL_COLORS } from '../lib/chart';
+import { formatDate, formatPercent, formatPrice, modelLabel } from '../lib/format';
+import { readSignals } from '../lib/signals';
+
+const versusBaseline = (skill) => ({
+  text: skill === 0 ? 'Same as baseline' : `${Math.abs(skill * 100).toFixed(1)}% ${skill > 0 ? 'better' : 'worse'}`,
+  tone: skill > 0 ? 'up' : skill < 0 ? 'down' : undefined,
+});
 
 export default function Dashboard() {
-  const [data, setData] = useState(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(null);
-  
-  const [availablePrimaryModels, setAvailablePrimaryModels] = useState([]);
-  const [selectedModels, setSelectedModels] = useState([]);
-  
-  const [tickerInput, setTickerInput] = useState('BTC-USD');
-  const [activeTicker, setActiveTicker] = useState('BTC-USD');
-  
-  // Fetch available models first
-  useEffect(() => {
-    const fetchModels = async () => {
-      try {
-        const response = await axios.get('/api/models');
-        
-        const primaryModels = response.data.models
-          .map(m => m.filename)
-          .filter(name => !name.toLowerCase().includes('oscillator') && !name.toLowerCase().startsWith('osc_'));
-          
-        const oscillatorModels = response.data.models
-          .map(m => m.filename)
-          .filter(name => name.toLowerCase().includes('oscillator') || name.toLowerCase().startsWith('osc_'));
-          
-        setAvailablePrimaryModels(primaryModels);
-        
-        // Select active primary model by default
-        if (response.data.active?.primary) {
-          setSelectedModels([response.data.active.primary]);
-        } else if (primaryModels.length > 0) {
-          setSelectedModels([primaryModels[0]]);
-        }
-      } catch (err) {
-        console.error("Failed to fetch models", err);
-      }
-    };
-    fetchModels();
-  }, []);
+  const { asset } = useOutletContext();
+  const { predictors, active, loading: loadingModels, error: modelsError } = useModels();
+  // One entry per colour, so a model keeps its colour when others come and go.
+  const [picked, setPicked] = useState(null);
+  const [showBaseline, setShowBaseline] = useState(false);
+  const [showZones, setShowZones] = useState(false);
 
-  // Fetch prediction data when selected models change
-  useEffect(() => {
-    if (selectedModels.length === 0) return;
-    
-    const fetchData = async () => {
-      setLoading(true);
-      setError(null);
-      try {
-        const params = new URLSearchParams();
-        selectedModels.forEach(m => params.append('models', m));
-        if (activeTicker) {
-          params.append('ticker', activeTicker);
-        }
-        
-        const response = await axios.get(`/api/data?${params.toString()}`);
-        setData(response.data);
-      } catch (err) {
-        setError(err.response?.data?.error || err.message);
-      } finally {
-        setLoading(false);
-      }
-    };
-    fetchData();
-  }, [selectedModels, activeTicker]);
+  const first = defaultModel(predictors, active.primary);
+  const slots = picked ?? MODEL_COLORS.map((_, i) => (i === 0 ? first ?? null : null));
+  const selected = slots.filter(Boolean);
+  const { data, error, loading, retry } = usePredictions({
+    ticker: asset.symbol, models: selected, enabled: selected.length > 0,
+  });
 
-  const togglePrimaryModel = (model) => {
-    setSelectedModels(prev => 
-      prev.includes(model) 
-        ? prev.filter(m => m !== model)
-        : [...prev, model]
-    );
+  const toggle = (name) => {
+    const at = slots.indexOf(name);
+    const slot = at >= 0 ? at : slots.indexOf(null);
+    if (slot < 0 || (at >= 0 && selected.length === 1)) return; // Full, or the last one.
+    setPicked(slots.map((m, i) => (i === slot ? (at >= 0 ? null : name) : m)));
   };
 
-  // Find the primary model's metrics or fallback to the first available
-  const primaryMetrics = data?.model_predictions?.[0]?.metrics;
+  const slotKey = slots.join('|');
+  const lines = useMemo(() => (data?.model_predictions ?? [])
+    .map((m) => ({ ...m, slot: slotKey.split('|').indexOf(m.name) }))
+    .filter((m) => m.slot >= 0)
+    .map((m) => ({ name: modelLabel(m.name), color: MODEL_COLORS[m.slot], prices: m.predicted_prices })),
+  [data, slotKey]);
+  const signal = useMemo(() => data && readSignals(data.signals, data.dates.length), [data]);
+
+  const current = data?.ticker === asset.symbol ? data : null;
+  const results = Object.fromEntries((current?.model_predictions ?? []).map((m) => [m.name, m]));
+  const main = results[selected[0]];
+
+  const noModels = !loadingModels && predictors.length === 0;
+  const problem = modelsError ?? error ?? (noModels ? 'No trained models yet. Train one on the Train page.' : null);
 
   return (
-    <section className="section active" id="section-dashboard">
-      <div className="page-header">
-        <h2>Price Predictor</h2>
-        <p className="header-subtitle">Real-time primary model predictions</p>
-      </div>
-      
-      {error && <p style={{ color: 'var(--danger)', marginBottom: '20px' }}>Error loading data: {error}</p>}
-      
-      {data && (
-        <>
-          <div className="grid-4 metrics-row" id="metrics-row">
-            <MetricCard label="Ticker" value={data.ticker || '—'} />
-            <MetricCard label="Data Points" value={data.test_points || 0} />
-            <MetricCard label="MAE" value={primaryMetrics?.MAE ? primaryMetrics.MAE.toFixed(4) : '—'} />
-          </div>
+    <div className="split">
+      <div>
+        <AssetView
+          asset={asset}
+          data={data}
+          loading={loading}
+          error={problem}
+          onRetry={retry}
+          toggles={[
+            { name: 'Baseline', on: showBaseline, set: setShowBaseline },
+            ...(signal ? [{ name: 'Signals', on: showZones, set: setShowZones }] : []),
+          ]}
+          columns={[
+            ...lines.map((l) => ({ name: l.name, valueAt: (i) => formatPrice(l.prices[i], data.ticker) })),
+            { name: 'Baseline', valueAt: (i) => formatPrice(data.baseline.predicted_prices[i], data.ticker) },
+          ]}
+        >
+          {(view) => (
+            <>
+              <div className="chart-frame">
+                <PriceChart data={data} lines={lines} showBaseline={showBaseline} zones={showZones ? signal?.zones : null} {...view} />
+              </div>
+              {showZones && signal && <ZoneLegend />}
+            </>
+          )}
+        </AssetView>
 
-          <div className="card" id="chart-card">
-            <div className="card-header" style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-              <h3>Price Prediction Overlay</h3>
-              <div>
-                <strong style={{ display: 'block', marginBottom: '8px', fontSize: '0.85em', color: 'var(--text-muted)' }}>PRIMARY MODELS</strong>
-                <div className="model-pills-container" style={{ display: 'flex', gap: '10px', flexWrap: 'wrap' }}>
-                  {availablePrimaryModels.map(model => (
-                    <button 
-                      key={model}
-                      className={`btn btn-sm ${selectedModels.includes(model) ? 'btn-primary' : 'btn-secondary'}`}
-                      onClick={() => togglePrimaryModel(model)}
-                    >
-                      {model}
-                    </button>
-                  ))}
-                </div>
-              </div>
-              
-              <div>
-                <strong style={{ display: 'block', marginBottom: '8px', fontSize: '0.85em', color: 'var(--text-muted)' }}>TARGET ASSET</strong>
-                <div style={{ display: 'flex', gap: '10px', alignItems: 'center' }}>
-                  <input 
-                    type="text" 
-                    className="form-control" 
-                    value={tickerInput}
-                    onChange={(e) => setTickerInput(e.target.value.toUpperCase())}
-                    placeholder="e.g. AAPL, BTC-USD, TSLA"
-                    style={{ maxWidth: '200px' }}
-                  />
-                  <button 
-                    className="btn btn-primary btn-sm"
-                    onClick={() => setActiveTicker(tickerInput)}
-                  >
-                    Apply Ticker
-                  </button>
-                </div>
-              </div>
-            </div>
-            <div className="chart-container" style={{ position: 'relative', height: '500px', padding: '20px' }}>
-              {loading && (
-                <div style={{ position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'rgba(10, 14, 26, 0.7)', zIndex: 10 }}>
-                  <p>Loading predictions...</p>
-                </div>
-              )}
-              <PriceChart data={data} />
-            </div>
-          </div>
-        </>
-      )}
-    </section>
+        {current && main && (
+          <section className="block">
+            <h2>{modelLabel(main.name)} results</h2>
+            <Stats items={[
+              { label: 'Average error', value: formatPercent(main.metrics.MAPE) },
+              { label: 'Average miss', value: formatPrice(main.metrics.MAE, asset.symbol) },
+              { label: 'Against baseline', value: versusBaseline(main.skill_vs_baseline).text, tone: versusBaseline(main.skill_vs_baseline).tone },
+              { label: 'Tested from', value: formatDate(current.dates[0]) },
+              { label: 'Days tested', value: current.test_points.toLocaleString('en-GB') },
+            ]} />
+          </section>
+        )}
+      </div>
+
+      <aside className="panel">
+        <h2>Models</h2>
+        <p className="muted">Pick up to {MODEL_COLORS.length} to compare. Each predicts the next day’s close.</p>
+        <ul className="rows">
+          {predictors.map(({ filename }) => {
+            const slot = slots.indexOf(filename);
+            const on = slot >= 0;
+            const result = results[filename];
+            const versus = result && versusBaseline(result.skill_vs_baseline);
+            const skipped = on && current?.skipped_models?.find((m) => m.name === filename);
+            return (
+              <li key={filename}>
+                <button
+                  type="button"
+                  className="row"
+                  aria-pressed={on}
+                  disabled={on ? selected.length === 1 : selected.length === MODEL_COLORS.length}
+                  onClick={() => toggle(filename)}
+                >
+                  <span className="mark" style={on ? { background: MODEL_COLORS[slot] } : undefined}>
+                    {on ? <Check size={14} aria-hidden="true" /> : <Plus size={14} aria-hidden="true" />}
+                  </span>
+                  <span className="row-text">
+                    <strong>{modelLabel(filename)}</strong>
+                    <small>{skipped ? skipped.reason : filename === active.primary ? 'Active' : on ? 'Comparing' : 'Tap to compare'}</small>
+                  </span>
+                  {result && (
+                    <span className="row-value">
+                      <strong>{formatPercent(result.metrics.MAPE)}</strong>
+                      <small className={versus.tone}>{versus.text}</small>
+                    </span>
+                  )}
+                </button>
+              </li>
+            );
+          })}
+          {current && (
+            <li className="row row-baseline">
+              <span className="mark mark-dashed" />
+              <span className="row-text"><strong>{current.baseline.name}</strong><small>Baseline to beat</small></span>
+              <span className="row-value"><strong>{formatPercent(current.baseline.metrics.MAPE)}</strong><small>Average error</small></span>
+            </li>
+          )}
+        </ul>
+      </aside>
+    </div>
   );
 }

@@ -1,325 +1,194 @@
-import { useState, useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { useOutletContext } from 'react-router-dom';
 import axios from 'axios';
+import useModels, { defaultModel } from '../hooks/useModels';
+import Stats from '../components/Stats';
+import { errorText, modelLabel } from '../lib/format';
+
+const OSCILLATORS = [
+  ['residual', 'Residual (standard)'],
+  ['classification', 'Classification (probabilities)'],
+  ['self_learning', 'Self-learning (max profit)'],
+  ['threshold', 'Threshold (dynamic cutoffs)'],
+];
+const PHASES = { primary: 'Training the prediction model', oscillator: 'Training the oscillator' };
+
+const newName = (type) => `${type}_${new Date().toISOString().slice(0, 19).replace('T', '_').replaceAll(':', '')}`;
+const toEpochs = (text) => Math.max(0, parseInt(text, 10) || 0);
+
+function Field({ label, hint, children }) {
+  return <label className="field"><span>{label}</span>{children}{hint && <small>{hint}</small>}</label>;
+}
+
+function OscillatorSelect(props) {
+  return <select {...props}>{OSCILLATORS.map(([value, name]) => <option key={value} value={value}>{name}</option>)}</select>;
+}
+
+function Progress({ status }) {
+  const logRef = useRef(null);
+  const lines = status?.logs?.length ?? 0;
+  useEffect(() => {
+    if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight;
+  }, [lines]);
+
+  if (!lines) {
+    return <p className="empty">Nothing is training. Progress and logs will show here.</p>;
+  }
+  const { is_training: running, phase, epoch, total_epochs: total, history = {}, error } = status;
+  const latest = (key) => history[key]?.at(-1)?.toFixed(4) ?? '—';
+  const share = total ? Math.min(100, (epoch / total) * 100) : 0;
+  return (
+    <>
+      <p className={`run-state ${error ? 'down' : ''}`}>
+        {error ? 'Training failed' : running ? PHASES[phase] ?? 'Starting' : 'Finished'}
+      </p>
+      {error && <p className="notice bad">{error}</p>}
+      <div className="progress" role="progressbar" aria-label="Epochs" aria-valuemin={0} aria-valuemax={total} aria-valuenow={epoch}>
+        <span style={{ width: `${share}%` }} />
+      </div>
+      <Stats items={[
+        { label: 'Epoch', value: `${epoch} of ${total}` },
+        { label: 'Loss', value: latest('loss') },
+        { label: 'Validation loss', value: latest('val_loss') },
+      ]} />
+      <pre className="log" ref={logRef} tabIndex={0} aria-label="Training log">{status.logs.join('\n')}</pre>
+    </>
+  );
+}
 
 export default function Training() {
-  const [config, setConfig] = useState(null);
+  const { asset } = useOutletContext();
+  const { predictors, active, reload } = useModels();
+  const [form, setForm] = useState(null);
+  const [tune, setTune] = useState({ base: null, type: 'classification', epochs: 10 });
   const [status, setStatus] = useState(null);
-  const [isTraining, setIsTraining] = useState(false);
-  const [modelName, setModelName] = useState("");
-  const [oscillatorType, setOscillatorType] = useState("residual");
-  
-  const [availablePrimaryModels, setAvailablePrimaryModels] = useState([]);
-  const [selectedPrimaryModel, setSelectedPrimaryModel] = useState("");
-  const [standaloneOscType, setStandaloneOscType] = useState("classification");
-  const [standaloneOscEpochs, setStandaloneOscEpochs] = useState(10);
-  
-  const terminalEndRef = useRef(null);
+  const [problem, setProblem] = useState(null);
+  const [polling, setPolling] = useState(true); // Picks up a run that is already going.
+  const running = Boolean(status?.is_training);
 
   useEffect(() => {
-    if (terminalEndRef.current) {
-      terminalEndRef.current.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [status?.logs, status?.progress_log]);
+    axios.get('/api/config').then(({ data }) => {
+      const type = data.model_architecture.model_type;
+      setForm({
+        ticker: asset.symbol,
+        type,
+        epochs: data.training.epochs,
+        oscillator: 'residual',
+        oscillatorEpochs: data.oscillator.oscillator_epochs,
+        name: newName(type),
+      });
+    }).catch((err) => setProblem(errorText(err)));
+  }, [asset.symbol]);
 
   useEffect(() => {
-    // Fetch initial config
-    axios.get('/api/config').then(res => {
-      setConfig(res.data);
-      const dateStr = new Date().toISOString().replace(/T/, '_').replace(/:/g, '').split('.')[0];
-      setModelName(`${res.data.MODEL_TYPE}_${dateStr}`);
-    }).catch(console.error);
-
-    // Fetch available models for oscillator fine-tuning
-    axios.get('/api/models').then(res => {
-      const primaryModels = res.data.models
-        .map(m => m.filename)
-        .filter(name => !name.toLowerCase().includes('oscillator') && !name.toLowerCase().startsWith('osc_') && name.endsWith('.keras'));
-      setAvailablePrimaryModels(primaryModels);
-      if (res.data.active?.primary) {
-        setSelectedPrimaryModel(res.data.active.primary);
-      } else if (primaryModels.length > 0) {
-        setSelectedPrimaryModel(primaryModels[0]);
+    if (!polling) return undefined;
+    let stopped = false;
+    let timer;
+    const poll = async () => {
+      try {
+        const { data } = await axios.get('/api/training_status');
+        if (stopped) return;
+        setStatus(data);
+        if (!data.is_training) { setPolling(false); reload(); return; }
+      } catch (err) {
+        if (stopped) return;
+        setProblem(errorText(err));
       }
-    }).catch(console.error);
-  }, []);
+      timer = setTimeout(poll, 1000);
+    };
+    poll();
+    return () => { stopped = true; clearTimeout(timer); };
+  }, [polling, reload]);
 
-  useEffect(() => {
-    let interval;
-    if (isTraining) {
-      interval = setInterval(async () => {
-        try {
-          const res = await axios.get('/api/training_status');
-          setStatus(res.data);
-          if (!res.data.is_training) {
-            setIsTraining(false);
-          }
-        } catch (err) {
-          console.error(err);
-        }
-      }, 1000);
-    }
-    return () => clearInterval(interval);
-  }, [isTraining]);
-
-  const startTraining = async () => {
+  const start = async (path, params) => {
+    setProblem(null);
     try {
-      const oscEpochs = config.OSCILLATOR_EPOCHS || 10;
-      await axios.post(`/api/train?model_type=${config.MODEL_TYPE}&epochs=${config.EPOCHS}&oscillator_epochs=${oscEpochs}&model_name=${modelName}&oscillator_type=${oscillatorType}`, config);
-      setIsTraining(true);
+      await axios.post(path, null, { params });
+      // The server flags the run a moment after replying, so show it as started.
+      setStatus({ is_training: true, epoch: 0, total_epochs: params.epochs, logs: ['Starting…'] });
+      setTimeout(() => setPolling(true), 800);
     } catch (err) {
-      console.error(err);
+      setProblem(errorText(err));
     }
   };
 
-  const startOscillatorTraining = async () => {
-    try {
-      await axios.post(`/api/train_oscillator?primary_model_name=${selectedPrimaryModel}&oscillator_type=${standaloneOscType}&epochs=${standaloneOscEpochs}`);
-      setIsTraining(true);
-    } catch (err) {
-      console.error(err);
-    }
-  };
+  const set = (key) => (e) => setForm({ ...form, [key]: e.target.value });
+  const base = tune.base ?? defaultModel(predictors, active.primary) ?? '';
 
   return (
-    <section className="section active">
-      <div className="page-header">
-        <h2>Model Training</h2>
-        <p className="header-subtitle">Configure hyperparameters and train a new dual-stream model</p>
-      </div>
+    <div className="split split-even">
+      <div>
+        <h1 className="page-title">Train</h1>
+        {problem && <p className="notice bad" role="alert">{problem}</p>}
 
-      <div className="card" style={{ marginBottom: '20px' }}>
-        <div className="card-header">
-          <h3>Training Configuration</h3>
-        </div>
-        <div style={{ padding: '20px' }}>
-          {config ? (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-              <div>
-                <label>Ticker Primary: </label>
-                <input 
-                  type="text" 
-                  value={config.TICKER_PRIMARY} 
-                  onChange={e => setConfig({...config, TICKER_PRIMARY: e.target.value})} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px' }}
-                />
+        <form
+          className="block"
+          onSubmit={(e) => {
+            e.preventDefault();
+            start('/api/train', {
+              ticker: form.ticker.trim().toUpperCase(),
+              model_type: form.type,
+              epochs: form.epochs,
+              oscillator_type: form.oscillator,
+              oscillator_epochs: form.oscillatorEpochs,
+              model_name: form.name.trim(),
+            });
+          }}
+        >
+          <h2>New model</h2>
+          <p className="muted">Trains a prediction model, then an oscillator on top of it.</p>
+          {form && (
+            <>
+              <div className="fields">
+                <Field label="Ticker"><input required value={form.ticker} onChange={set('ticker')} /></Field>
+                <Field label="Name"><input required pattern="[\w \-]+" title="Letters, numbers, spaces, - and _" value={form.name} onChange={set('name')} /></Field>
+                <Field label="Model">
+                  <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value, name: newName(e.target.value) })}>
+                    <option value="lstm">LSTM</option>
+                    <option value="mtl">Multi-task (MTL)</option>
+                    <option value="extended_mtl">Extended MTL (momentum and rotation)</option>
+                  </select>
+                </Field>
+                <Field label="Epochs"><input type="number" min="1" required value={form.epochs || ''} onChange={(e) => setForm({ ...form, epochs: toEpochs(e.target.value) })} /></Field>
+                <Field label="Oscillator"><OscillatorSelect value={form.oscillator} onChange={set('oscillator')} /></Field>
+                <Field label="Oscillator epochs"><input type="number" min="1" required value={form.oscillatorEpochs || ''} onChange={(e) => setForm({ ...form, oscillatorEpochs: toEpochs(e.target.value) })} /></Field>
               </div>
-              <div>
-                <label>Primary Epochs: </label>
-                <input 
-                  type="number" 
-                  value={config.EPOCHS} 
-                  onChange={e => setConfig({...config, EPOCHS: parseInt(e.target.value) || 0})} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', marginRight: '15px' }}
-                />
-                <label>Oscillator Epochs: </label>
-                <input 
-                  type="number" 
-                  value={config.OSCILLATOR_EPOCHS || 10} 
-                  onChange={e => setConfig({...config, OSCILLATOR_EPOCHS: parseInt(e.target.value) || 0})} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px' }}
-                />
-              </div>
-              <div>
-                <label>Model Architecture: </label>
-                <select 
-                  value={config.MODEL_TYPE} 
-                  onChange={e => {
-                    const newType = e.target.value;
-                    setConfig({...config, MODEL_TYPE: newType});
-                    const dateStr = new Date().toISOString().replace(/T/, '_').replace(/:/g, '').split('.')[0];
-                    setModelName(`${newType}_${dateStr}`);
-                  }} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100%', marginTop: '5px' }}
-                >
-                  <option value="lstm">Single-Stream LSTM</option>
-                  <option value="mtl">Multi-Task Learning (MTL)</option>
-                  <option value="extended_mtl">Extended MTL (Momentum-Rotation)</option>
-                </select>
-              </div>
-              <div>
-                <label>Oscillator Architecture: </label>
-                <select 
-                  value={oscillatorType} 
-                  onChange={e => setOscillatorType(e.target.value)} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100%', marginTop: '5px' }}
-                >
-                  <option value="residual">Residual Oscillator (Standard)</option>
-                  <option value="classification">Classification Oscillator (Probabilities)</option>
-                  <option value="self_learning">Self-Learning Oscillator (Max Profit)</option>
-                  <option value="threshold">Threshold Oscillator (Dynamic Cutoffs)</option>
-                </select>
-              </div>
-              <div>
-                <label>Model Name: </label>
-                <input 
-                  type="text" 
-                  value={modelName} 
-                  onChange={e => setModelName(e.target.value)} 
-                  style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100%', marginTop: '5px' }}
-                />
-              </div>
-              <button 
-                className="btn btn-primary" 
-                onClick={startTraining} 
-                disabled={isTraining}
-                style={{ alignSelf: 'flex-start', padding: '10px 20px', borderRadius: '8px', cursor: 'pointer' }}
-              >
-                {isTraining ? 'Training in progress...' : 'Start Training'}
-              </button>
-            </div>
-          ) : (
-            <p>Loading config...</p>
+              <button className="btn btn-main" disabled={running}>{running ? 'Training…' : 'Start training'}</button>
+            </>
           )}
-        </div>
+        </form>
+
+        <form
+          className="block"
+          onSubmit={(e) => {
+            e.preventDefault();
+            start('/api/train_oscillator', {
+              ticker: form.ticker.trim().toUpperCase(),
+              primary_model_name: base,
+              oscillator_type: tune.type,
+              epochs: tune.epochs,
+            });
+          }}
+        >
+          <h2>Oscillator only</h2>
+          <p className="muted">Trains a new oscillator on an existing model, using the ticker above.</p>
+          <div className="fields">
+            <Field label="Prediction model">
+              <select value={base} onChange={(e) => setTune({ ...tune, base: e.target.value })}>
+                {predictors.map((m) => <option key={m.filename} value={m.filename}>{modelLabel(m.filename)}</option>)}
+              </select>
+            </Field>
+            <Field label="Oscillator"><OscillatorSelect value={tune.type} onChange={(e) => setTune({ ...tune, type: e.target.value })} /></Field>
+            <Field label="Epochs"><input type="number" min="1" required value={tune.epochs || ''} onChange={(e) => setTune({ ...tune, epochs: toEpochs(e.target.value) })} /></Field>
+          </div>
+          <button className="btn" disabled={running || !base || !form}>Train oscillator</button>
+        </form>
       </div>
 
-      <div className="card" style={{ marginBottom: '20px' }}>
-        <div className="card-header">
-          <h3>Oscillator Fine-Tuning</h3>
-        </div>
-        <div style={{ padding: '20px' }}>
-          <p style={{ marginBottom: '15px', color: 'var(--text-muted)' }}>
-            Rapidly train a new complementary oscillator on top of an existing primary model.
-          </p>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '15px' }}>
-            <div>
-              <label>Primary Model Base: </label>
-              <select 
-                value={selectedPrimaryModel} 
-                onChange={e => setSelectedPrimaryModel(e.target.value)} 
-                style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100%', marginTop: '5px' }}
-              >
-                {availablePrimaryModels.map(m => (
-                  <option key={m} value={m}>{m}</option>
-                ))}
-              </select>
-            </div>
-            <div>
-              <label>Oscillator Architecture: </label>
-              <select 
-                value={standaloneOscType} 
-                onChange={e => setStandaloneOscType(e.target.value)} 
-                style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100%', marginTop: '5px' }}
-              >
-                <option value="residual">Residual Oscillator (Standard)</option>
-                <option value="classification">Classification Oscillator (Probabilities)</option>
-                <option value="self_learning">Self-Learning Oscillator (Max Profit)</option>
-                <option value="threshold">Threshold Oscillator (Dynamic Cutoffs)</option>
-              </select>
-            </div>
-            <div>
-              <label>Epochs: </label>
-              <input 
-                type="number" 
-                value={standaloneOscEpochs} 
-                onChange={e => setStandaloneOscEpochs(parseInt(e.target.value) || 0)} 
-                style={{ background: 'rgba(0,0,0,0.2)', border: '1px solid var(--border-subtle)', color: 'white', padding: '5px', borderRadius: '4px', width: '100px', marginTop: '5px' }}
-              />
-            </div>
-            <button 
-              className="btn btn-secondary" 
-              onClick={startOscillatorTraining} 
-              disabled={isTraining || !selectedPrimaryModel}
-              style={{ alignSelf: 'flex-start', padding: '10px 20px', borderRadius: '8px', cursor: 'pointer' }}
-            >
-              {isTraining ? 'Training in progress...' : 'Train Oscillator Only'}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {status && (status.is_training || (status.logs && status.logs.length > 0)) && (
-        <div className="card terminal-card" style={{ marginTop: '20px', background: '#0d1117', border: '1px solid #30363d', borderRadius: '10px', overflow: 'hidden', boxShadow: '0 10px 30px rgba(0,0,0,0.5)' }}>
-          <div className="terminal-header" style={{ display: 'flex', alignItems: 'center', padding: '10px 15px', background: '#161b22', borderBottom: '1px solid #30363d' }}>
-            <div style={{ display: 'flex', gap: '8px' }}>
-              <div style={{ width: '12px', height: '12px', borderRadius: '50%', background: '#ff5f56' }}></div>
-              <div style={{ width: '12px', height: '12px', borderRadius: '50%', background: '#ffbd2e' }}></div>
-              <div style={{ width: '12px', height: '12px', borderRadius: '50%', background: '#27c93f' }}></div>
-            </div>
-            <div style={{ margin: '0 auto', color: '#8b949e', fontSize: '12px', fontFamily: 'monospace' }}>
-              bash - training_pipeline
-            </div>
-            {/* placeholder to balance flex */}
-            <div style={{ width: '52px' }}></div>
-          </div>
-          <div 
-            className="terminal-body" 
-            style={{ 
-              padding: '20px', 
-              height: '400px', 
-              overflowY: 'auto', 
-              fontFamily: 'Consolas, Monaco, "Courier New", monospace',
-              fontSize: '13px',
-              color: '#c9d1d9',
-              lineHeight: '1.6'
-            }}
-          >
-            {status.logs && status.logs.map((log, i) => (
-              <div key={i} style={{ 
-                color: log.includes('[ERROR]') ? '#ff7b72' : 
-                       log.includes('[SYSTEM]') ? '#79c0ff' : 
-                       log.includes('[PRIMARY]') ? '#a5d6ff' : 
-                       log.includes('[OSCILLATOR]') ? '#d2a8ff' : '#c9d1d9',
-                marginBottom: '4px'
-              }}>
-                <span style={{ color: '#8b949e', marginRight: '12px' }}>$</span>
-                {log}
-              </div>
-            ))}
-            
-            {status.progress_log && (
-              <div style={{ color: '#3fb950', marginTop: '12px', marginBottom: '8px' }}>
-                <span style={{ color: '#8b949e', marginRight: '12px' }}>&gt;</span>
-                {status.progress_log}
-              </div>
-            )}
-            
-            {/* Mini stats display during epochs */}
-            {status.is_training && status.epoch > 0 && (
-              <div style={{ 
-                display: 'grid', 
-                gridTemplateColumns: 'repeat(4, 1fr)', 
-                gap: '10px', 
-                padding: '10px', 
-                background: 'rgba(139, 148, 158, 0.1)', 
-                borderRadius: '6px',
-                marginTop: '10px',
-                marginBottom: '10px'
-              }}>
-                <div><span style={{color: '#8b949e'}}>Epoch:</span> {status.epoch}/{status.total_epochs}</div>
-                <div><span style={{color: '#8b949e'}}>Loss:</span> {status.loss?.toFixed(4)}</div>
-                <div><span style={{color: '#8b949e'}}>Val Loss:</span> {status.val_loss?.toFixed(4)}</div>
-                <div><span style={{color: '#8b949e'}}>MAE:</span> {status.mae?.toFixed(4)}</div>
-              </div>
-            )}
-
-            {status.is_training && (
-              <div style={{ marginTop: '8px', display: 'flex', alignItems: 'center', gap: '8px' }}>
-                <span style={{ color: '#8b949e' }}>$</span>
-                <span style={{ display: 'inline-block', width: '8px', height: '16px', background: '#c9d1d9', animation: 'blink 1s step-end infinite' }}></span>
-              </div>
-            )}
-            <div ref={terminalEndRef} />
-          </div>
-        </div>
-      )}
-
-      <style>{`
-        @keyframes blink {
-          0%, 100% { opacity: 1; }
-          50% { opacity: 0; }
-        }
-        .terminal-body::-webkit-scrollbar {
-          width: 8px;
-        }
-        .terminal-body::-webkit-scrollbar-track {
-          background: #0d1117;
-        }
-        .terminal-body::-webkit-scrollbar-thumb {
-          background: #30363d;
-          border-radius: 4px;
-        }
-      `}</style>
-    </section>
+      <aside className="panel">
+        <h2>Progress</h2>
+        <Progress status={status} />
+      </aside>
+    </div>
   );
 }

@@ -4,6 +4,7 @@ numpy-quaternion
 scipy
 numpy
 pandas
+requests
 scikit-learn
 matplotlib
 fastapi>=0.100.0

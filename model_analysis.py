@@ -19,7 +19,11 @@ import logging
 from typing import Tuple, Dict, Optional
 
 import config
-from quaternion_encoder import decode_quaternion_to_price
+from quaternion_encoder import (
+    compose_next_quaternion,
+    decode_quaternion_to_price,
+    predict_states,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +34,7 @@ def simulate_autoregressive(
     initial_sequence: np.ndarray,
     n_steps: int,
     initial_context: Optional[np.ndarray] = None,
+    initial_state: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Pure auto-regressive prediction (predicts its own future).
 
@@ -46,6 +51,9 @@ def simulate_autoregressive(
         initial_context: The starting context window for dual-stream models,
             shape (1, seq_len, n_context_features).  Ignored for
             single-stream models.
+        initial_state: Last known quaternion state, shape (1, 4).  Pass it when
+            the model works on path deltas, so that each predicted delta is
+            applied to the running state.
 
     Returns:
         Array of decoded close prices of shape (n_steps,).
@@ -71,6 +79,7 @@ def simulate_autoregressive(
         current_q_state = None
         
     predictions_scaled = []
+    path_state = initial_state
 
     for _ in range(n_steps):
         # Build model input
@@ -83,7 +92,11 @@ def simulate_autoregressive(
 
         # Predict next quaternion (shape: (1, 4))
         next_q = predictor.predict(model_input)
-        predictions_scaled.append(next_q[0])
+        if path_state is not None:
+            path_state = compose_next_quaternion(path_state, next_q)
+            predictions_scaled.append(path_state[0])
+        else:
+            predictions_scaled.append(next_q[0])
 
         # Slide the price window: drop oldest, append prediction
         next_q_expanded = np.expand_dims(next_q, axis=1)
@@ -115,6 +128,7 @@ def simulate_teacher_forcing(
     scaler,
     X_test: np.ndarray,
     ctx_X_test: Optional[np.ndarray] = None,
+    q_current: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Teacher-forced prediction (1-step ahead using actual history).
 
@@ -124,6 +138,7 @@ def simulate_teacher_forcing(
         X_test: Price sequences, shape (N, seq_len, 4).
         ctx_X_test: Context sequences for dual-stream, shape
             (N, seq_len, n_context_features).  Ignored for single-stream.
+        q_current: Last known states, for models trained on path deltas.
 
     Returns:
         Array of decoded close prices of shape (N,).
@@ -138,15 +153,8 @@ def simulate_teacher_forcing(
         is_extended
     )
 
-    if is_extended:
-        model_input = X_test
-    elif is_dual and ctx_X_test is not None:
-        model_input = [X_test, ctx_X_test]
-    else:
-        model_input = X_test
-
     # Predict all next steps in batch
-    predictions_scaled = predictor.predict(model_input)
+    predictions_scaled = predict_states(predictor, X_test, ctx_X_test, q_current)
 
     # Decode w component to close prices
     predicted_prices = decode_quaternion_to_price(predictions_scaled, scaler)
@@ -184,6 +192,29 @@ def analyze_errors(actual: np.ndarray, predicted: np.ndarray) -> Dict[str, float
 
     logger.info("Error Metrics: MAE=%.2f, RMSE=%.2f, MAPE=%.2f%%", mae, rmse, mape)
     return metrics
+
+
+def persistence_baseline(close: np.ndarray, target_rows: np.ndarray) -> np.ndarray:
+    """Predict that each close simply repeats the previous one.
+
+    Any useful model has to beat this.
+
+    Args:
+        close: Full series of actual closes.
+        target_rows: Rows being predicted (all >= 1).
+    """
+    return np.asarray(close)[np.asarray(target_rows) - 1]
+
+
+def skill_score(actual: np.ndarray, predicted: np.ndarray, baseline: np.ndarray) -> float:
+    """Fraction of the baseline's MAE that the model removes.
+
+    Above 0 beats the baseline, 0 matches it, below 0 is worse.
+    """
+    baseline_mae = np.mean(np.abs(actual - baseline))
+    if baseline_mae == 0:
+        return 0.0
+    return float(1 - np.mean(np.abs(actual - predicted)) / baseline_mae)
 
 
 def plot_results(

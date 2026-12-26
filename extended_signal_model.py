@@ -64,7 +64,7 @@ class ExtendedPipeline:
         # 3. Oscillator Signal
         signal = self.oscillator.predict(residuals, q_next)
         
-        # 4. Decode to actual price (w component = next open)
+        # 4. Decode to actual price (w component = next close)
         if q_next.ndim == 1:
             q_next_reshaped = q_next.reshape(1, -1)
         else:

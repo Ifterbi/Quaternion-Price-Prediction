@@ -28,6 +28,8 @@ import logging
 from typing import Optional, Tuple, Dict, Union, List
 from io import StringIO
 
+from config import MODEL_TARGET_SUFFIX
+
 logger = logging.getLogger(__name__)
 
 
@@ -190,7 +192,8 @@ class QuaternionLSTMPredictor:
                 Dropout(self.dropout_rate),
                 Dense(self.dense_units, activation="relu"),
                 Dense(self.output_size, activation="linear"),
-            ]
+            ],
+            name="SingleStreamQuaternionLSTM" + MODEL_TARGET_SUFFIX,
         )
         return model
 
@@ -279,7 +282,7 @@ class QuaternionLSTMPredictor:
         model = Model(
             inputs=[price_input, context_input],
             outputs=output,
-            name="DualStreamQuaternionLSTM",
+            name="DualStreamLSTM" + MODEL_TARGET_SUFFIX,
         )
         return model
 

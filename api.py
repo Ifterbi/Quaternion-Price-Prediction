@@ -17,7 +17,7 @@ import time
 import logging
 import importlib
 import shutil
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Optional, List
 
@@ -34,20 +34,30 @@ import config
 from data_fetcher import fetch_bitcoin_data, get_ohlcv
 from quaternion_encoder import (
     encode_dataframe,
-    decode_quaternion_to_price,
     compute_quaternion_path,
     prepare_training_data,
     compute_residuals,
+    predict_states,
+    stack_train_test,
     prepare_oscillator_data,
 )
 from extended_encoder import prepare_extended_training_data
 from oscillator_data import prepare_oscillator_training_data
-from model_factory import build_primary_model
+from model_factory import (
+    base_model_name,
+    build_primary_model,
+    check_model_target,
+    uses_sentiment,
+    wrap_loaded_model,
+)
+from sentiment_features import headlines_for_day, news_candles
 from signal_model import ResidualOscillator
 from model_analysis import (
     simulate_autoregressive,
     simulate_teacher_forcing,
     analyze_errors,
+    persistence_baseline,
+    skill_score,
 )
 
 logger = logging.getLogger(__name__)
@@ -341,6 +351,60 @@ async def search_ticker(q: str = Query(..., min_length=1)):
         return {"results": [], "error": str(e)}
 
 
+# ── Prices ────────────────────────────────────
+
+class UnknownTicker(ValueError):
+    """Yahoo Finance has no prices for the requested ticker."""
+
+
+def _fetch_prices(ticker: Optional[str] = None):
+    """
+    Daily candles for ``ticker``, or for the configured ticker if none is given.
+
+    The configured fallback only stands in for the configured ticker: showing
+    another asset's prices under the name the user asked for would mislead.
+    """
+    try:
+        return get_ohlcv(fetch_bitcoin_data(
+            ticker_primary=ticker or config.TICKER_PRIMARY,
+            ticker_fallback=ticker or config.TICKER_FALLBACK,
+            start=config.DEFAULT_START_DATE,
+            interval=config.DEFAULT_INTERVAL,
+        ))
+    except ValueError as e:
+        if ticker:
+            raise UnknownTicker(f"No price history found for {ticker}.") from e
+        raise
+
+
+def _news_window(ohlcv_df, ticker: Optional[str] = None):
+    """The candles a sentiment model may use, and their sentiment features."""
+    symbol = ticker or config.TICKER_PRIMARY
+    if symbol != config.NEWS_TICKER:
+        raise ValueError(f"Sentiment models use Bitcoin news, so they can't be used on {symbol}.")
+    return news_candles(ohlcv_df)
+
+
+def _prepare(ohlcv_df, arch_type: str, seq_len: int, dual_stream: bool, sentiment=None):
+    """Model inputs and targets for one architecture."""
+    if arch_type == "extended_mtl":
+        return prepare_extended_training_data(
+            ohlcv_df,
+            sequence_length=seq_len,
+            train_split=config.TRAIN_TEST_SPLIT,
+            extra_context=sentiment,
+        )
+    return prepare_training_data(
+        ohlcv_df,
+        sequence_length=seq_len,
+        train_split=config.TRAIN_TEST_SPLIT,
+        use_path_deltas=False,
+        dual_stream=dual_stream,
+        volume_ma_window=config.VOLUME_MA_WINDOW if config.DUAL_STREAM else 20,
+        extra_context=sentiment,
+    )
+
+
 # ── Inference / Data Endpoint ─────────────────
 
 @app.get("/api/data")
@@ -352,12 +416,7 @@ async def get_prediction_data(
     """Run full inference pipeline and return prediction data for charts."""
     try:
         # 1. Fetch OHLCV data
-        ohlcv_df = get_ohlcv(fetch_bitcoin_data(
-            ticker_primary=ticker if ticker else config.TICKER_PRIMARY,
-            ticker_fallback=config.TICKER_FALLBACK,
-            start=config.DEFAULT_START_DATE,
-            interval=config.DEFAULT_INTERVAL,
-        ))
+        ohlcv_df = _fetch_prices(ticker)
 
         if not models:
             models = [ACTIVE_MODELS["primary"]]
@@ -366,7 +425,7 @@ async def get_prediction_data(
         from lstm_model import ContextDropout
         
         loaded_models = []
-        min_seq_len = 9999
+        skipped_models = []
         
         # Phase 1: Load all models and determine sequence lengths
         for model_filename in models:
@@ -380,6 +439,13 @@ async def get_prediction_data(
                 custom_objects={"ContextDropout": ContextDropout}
             )
             
+            try:
+                predictor, mod_type, dual_stream = wrap_loaded_model(temp_model, model_filename)
+            except ValueError as e:
+                logger.warning("%s", e)
+                skipped_models.append({"name": model_filename, "reason": str(e)})
+                continue
+
             # Safely infer expected sequence length from model inputs
             seq_len = config.SEQUENCE_LENGTH
             try:
@@ -390,128 +456,108 @@ async def get_prediction_data(
             except Exception as e:
                 logger.warning("Could not infer sequence length for %s: %s", model_filename, e)
                 
-            min_seq_len = min(min_seq_len, seq_len)
-            
-            if temp_model.name == "MTLQuaternionPredictor":
-                mod_type = "mtl"
-            elif temp_model.name == "ExtendedMTLPredictor":
-                mod_type = "extended_mtl"
-            else:
-                mod_type = "lstm"
-                
-            predictor = build_primary_model(mod_type)
-            predictor.model = temp_model
-            
             loaded_models.append({
                 "filename": model_filename,
                 "predictor": predictor,
                 "seq_len": seq_len,
-                "mod_type": mod_type
+                "mod_type": mod_type,
+                "dual_stream": dual_stream,
+                "sentiment": uses_sentiment(temp_model),
             })
             
+        if not loaded_models and skipped_models:
+            return JSONResponse(
+                status_code=409,
+                content={"error": " ".join(m["reason"] for m in skipped_models)},
+            )
         if not loaded_models:
             return JSONResponse(status_code=404, content={"error": "No valid models found to load."})
 
-        # Phase 2: Prepare global reference data (using the minimum sequence length to get the maximum number of test points)
-        reference_data = prepare_training_data(
-            ohlcv_df,
-            sequence_length=min_seq_len,
-            train_split=config.TRAIN_TEST_SPLIT,
-            use_path_deltas=False,
-            dual_stream=True,
-            volume_ma_window=config.VOLUME_MA_WINDOW if config.DUAL_STREAM else 20,
-        )
-        
-        global_scaler = reference_data["scaler"]
-        actual_prices = decode_quaternion_to_price(reference_data["y_test"], global_scaler)
-        max_test_points = len(actual_prices)
-        
-        model_predictions = []
-        
-        # Phase 3: Run inference individually with the correct sequence lengths
+        # Sentiment models are tested where the news ends, other models on the
+        # newest prices.  The first model decides which period is shown: on the
+        # other period, a model would be judged on days it was trained on.
+        sentiment = None
+        news_end = None
+        with_news = loaded_models[0]["sentiment"]
+        for m in loaded_models:
+            if m["sentiment"] != with_news:
+                skipped_models.append({
+                    "name": m["filename"],
+                    "reason": "Tested on a different period, so it can't share a chart with "
+                              f"{loaded_models[0]['filename'].removesuffix('.keras')}.",
+                })
+        loaded_models = [m for m in loaded_models if m["sentiment"] == with_news]
+        if with_news:
+            try:
+                ohlcv_df, sentiment = _news_window(ohlcv_df, ticker)
+            except ValueError as e:
+                return JSONResponse(status_code=409, content={"error": str(e)})
+            news_end = ohlcv_df.index[-1].strftime("%Y-%m-%d")
+
+        close = ohlcv_df["Close"].to_numpy(dtype=float)
+        model_runs = []
+
+        # Phase 2: Run inference individually with the correct sequence lengths
         for m_info in loaded_models:
             model_filename = m_info["filename"]
             predictor = m_info["predictor"]
             seq_len = m_info["seq_len"]
             m_mod_type = m_info.get("mod_type", "lstm")
             
-            if m_mod_type == "extended_mtl":
-                m_data = prepare_extended_training_data(
-                    ohlcv_df,
-                    sequence_length=seq_len,
-                    train_split=config.TRAIN_TEST_SPLIT,
-                )
-            else:
-                m_data = prepare_training_data(
-                    ohlcv_df,
-                    sequence_length=seq_len,
-                    train_split=config.TRAIN_TEST_SPLIT,
-                    use_path_deltas=False,
-                    dual_stream=True,
-                    volume_ma_window=config.VOLUME_MA_WINDOW if config.DUAL_STREAM else 20,
-                )
+            m_data = _prepare(ohlcv_df, m_mod_type, seq_len, m_info["dual_stream"], sentiment)
             
-            X_test_m = m_data["X_test"]
-            ctx_X_test_m = m_data.get("ctx_X_test")
-            
-            # Predict
-            if m_mod_type == "extended_mtl":
-                predicted_prices = simulate_teacher_forcing(
-                    predictor, global_scaler, X_test_m
-                )
-            else:
-                predicted_prices = simulate_teacher_forcing(
-                    predictor, global_scaler, X_test_m, ctx_X_test=ctx_X_test_m,
-                )
-            
-            # Calculate alignment padding (how many points this model is missing compared to the max_test_points)
-            padding_needed = max_test_points - len(predicted_prices)
-            padded_predictions = ([None] * padding_needed) + [round(float(p), 4) for p in predicted_prices]
-            
-            # Error metrics (only calculate on the valid non-padded portion)
-            model_actual = actual_prices[padding_needed:]
-            metrics = analyze_errors(model_actual, predicted_prices)
-            
+            predicted_prices = simulate_teacher_forcing(
+                predictor,
+                m_data["scaler"],
+                m_data["X_test"],
+                ctx_X_test=m_data.get("ctx_X_test"),
+                q_current=m_data.get("q_current_test"),
+            )
+            model_runs.append((model_filename, m_data["test_target_rows"], predicted_prices))
+
+            if len(model_runs) == 1:
+                primary_predictor = predictor
+                primary_mod_type = m_mod_type
+                data = m_data  # Save for oscillator
+
+        # Phase 3: Compare every model with real closes and the baseline.
+        # Each test set ends on the newest row, so shorter ones pad on the left.
+        chart_rows = max((rows for _, rows, _ in model_runs), key=len)
+        actual_prices = close[chart_rows]
+        baseline_prices = persistence_baseline(close, chart_rows)
+
+        def _metrics(actual, predicted):
+            return {k: round(float(v), 4) for k, v in analyze_errors(actual, predicted).items()}
+
+        model_predictions = []
+        for model_filename, rows, predicted_prices in model_runs:
+            padding = [None] * (len(chart_rows) - len(rows))
             model_predictions.append({
                 "name": model_filename,
-                "predicted_prices": padded_predictions,
-                "metrics": {k: round(float(v), 4) for k, v in metrics.items()}
+                "predicted_prices": padding + [round(float(p), 4) for p in predicted_prices],
+                "metrics": _metrics(close[rows], predicted_prices),
+                # > 0 beats copying today's close, < 0 is worse
+                "skill_vs_baseline": round(
+                    skill_score(close[rows], predicted_prices, persistence_baseline(close, rows)), 4
+                ),
             })
-            
-            if model_filename == models[0]:
-                primary_predictor = predictor
-                data = m_data  # Save for oscillator
 
         # 7. Oscillator signals (using the first loaded model's residuals)
         signals = []
         next_signal = 0.0
-        if "primary_predictor" in locals():
+        oscillator_error = None
+        if model_runs:
             osc_name = oscillator if oscillator else ACTIVE_MODELS.get("oscillator", "")
             osc_path = os.path.join(config.MODEL_SAVE_DIR, osc_name)
             if os.path.exists(osc_path):
                 try:
-                    if m_mod_type == "extended_mtl":
-                        X_all = [
-                            np.concatenate([data["X_train"][0], data["X_test"][0]], axis=0),
-                            np.concatenate([data["X_train"][1], data["X_test"][1]], axis=0),
-                            np.concatenate([data["X_train"][2], data["X_test"][2]], axis=0)
-                        ]
-                        y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                        ctx_X_all = None
-                    else:
-                        X_all = np.concatenate([data["X_train"], data["X_test"]], axis=0)
-                        if isinstance(data["y_train"], dict):
-                            y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                        else:
-                            y_all = np.concatenate([data["y_train"], data["y_test"]], axis=0)
-                        ctx_X_all = np.concatenate([data["ctx_X_train"], data["ctx_X_test"]], axis=0)
-    
                     residuals, pred_q = compute_residuals(
-                        primary_predictor, X_all, y_all, global_scaler, ctx_X_test=ctx_X_all
+                        primary_predictor, scaler=data["scaler"], **stack_train_test(data)
                     )
     
                     temp_osc = tf.keras.models.load_model(osc_path, compile=False)
-                    osc_type_name = temp_osc.name
+                    check_model_target(temp_osc, osc_name)
+                    osc_type_name = base_model_name(temp_osc)
 
                     # Determine internal type string based on model name
                     if osc_type_name == "ClassificationOscillator":
@@ -608,21 +654,13 @@ async def get_prediction_data(
                         }
     
                     # Next signal
-                    if m_mod_type == "extended_mtl":
-                        model_input = [
-                            data["X_test"][0][-1:],
-                            data["X_test"][1][-1:],
-                            data["X_test"][2][-1:]
-                        ]
+                    if primary_mod_type == "extended_mtl":
+                        last_X = [x[-1:] for x in data["X_test"]]
                     else:
-                        last_x = data["X_test"][-1:]
-                        if "ctx_X_test" in data:
-                            last_ctx = data["ctx_X_test"][-1:]
-                            model_input = [last_x, last_ctx]
-                        else:
-                            model_input = last_x
-
-                    next_q = primary_predictor.predict(model_input)
+                        last_X = data["X_test"][-1:]
+                    last_ctx = data["ctx_X_test"][-1:] if "ctx_X_test" in data else None
+                    last_q = data["q_current_test"][-1:] if data.get("q_current_test") is not None else None
+                    next_q = predict_states(primary_predictor, last_X, last_ctx, last_q)
     
                     if internal_osc_type == "self_learning":
                         recent_inputs = osc_data_full["X_price_test"][-1:]
@@ -650,29 +688,87 @@ async def get_prediction_data(
                         next_signal = float(next_raw[0, 0])
                 except Exception as e:
                     logger.warning("Oscillator inference failed: %s", e, exc_info=True)
+                    oscillator_error = str(e)
                     signals = {"type": "residual", "values": []}
                     next_signal = 0.0
 
         # 8. Prepare dates
-        test_dates = ohlcv_df.index[-len(actual_prices):]
+        test_dates = ohlcv_df.index[chart_rows]
         dates = [d.strftime("%Y-%m-%d %H:%M") if hasattr(d, "strftime") else str(d)
                  for d in test_dates]
 
         return {
-            "ticker": config.TICKER_PRIMARY,
+            "ticker": ticker or config.TICKER_PRIMARY,
             "interval": config.DEFAULT_INTERVAL,
+            "news_end": news_end,  # Set when the chart stops where the news does.
             "dates": dates,
             "actual_prices": [round(float(p), 4) for p in actual_prices],
             "model_predictions": model_predictions,
+            "baseline": {
+                "name": "Copy today's close",
+                "predicted_prices": [round(float(p), 4) for p in baseline_prices],
+                "metrics": _metrics(actual_prices, baseline_prices),
+            },
+            "skipped_models": skipped_models,
+            "oscillator_error": oscillator_error,
             "signals": signals,
             "next_signal": next_signal,
             "data_points": len(ohlcv_df),
             "test_points": len(actual_prices),
         }
 
+    except UnknownTicker as e:
+        return JSONResponse(status_code=404, content={"error": str(e)})
     except Exception as e:
         logger.exception("Inference failed")
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+# ── News Sentiment (display only) ─────────────
+
+@app.get("/api/sentiment")
+async def get_sentiment():
+    """Daily news mood beside the Bitcoin price.  Reads stored scores only."""
+    try:
+        candles, features = news_candles(_fetch_prices(config.NEWS_TICKER))
+    except ValueError as e:
+        return JSONResponse(status_code=409, content={"error": str(e)})
+    except Exception as e:
+        logger.exception("Loading the news mood failed")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+    dates = candles.index.strftime("%Y-%m-%d").tolist()
+    has_news = features["has_news"] == 1
+    return {
+        "ticker": config.NEWS_TICKER,
+        "news_end": dates[-1],
+        "dates": dates,
+        "actual_prices": [round(float(p), 4) for p in candles["Close"]],
+        # null marks a day without headlines, which is not the same as neutral.
+        "mood": [round(float(v), 4) if ok else None
+                 for v, ok in zip(features["sentiment_mean"], has_news)],
+        "disagreement": [round(float(v), 4) if ok else None
+                         for v, ok in zip(features["sentiment_disagreement"], has_news)],
+    }
+
+
+@app.get("/api/headlines")
+async def get_headlines(day: date):
+    """The headlines behind one day's mood."""
+    rows = headlines_for_day(day.isoformat())
+    return {
+        "day": day.isoformat(),
+        "headlines": [
+            {
+                "title": r.title,
+                "source": r.source,
+                # Only web links: the addresses come from an outside dataset.
+                "url": r.url if str(r.url).startswith(("https://", "http://")) else None,
+                "published_at": r.published_at.strftime("%Y-%m-%d %H:%M"),
+                "sentiment": None if pd.isna(r.sentiment) else float(r.sentiment),
+            }
+            for r in rows.itertuples()
+        ],
+    }
 
 
 # ── Training Endpoints ────────────────────────
@@ -682,6 +778,7 @@ async def start_oscillator_training(
     epochs: Optional[int] = Query(None, description="Number of epochs to train"),
     primary_model_name: str = Query(..., description="Name of the primary model to attach to"),
     oscillator_type: str = Query("classification", description="Type of oscillator to train"),
+    ticker: Optional[str] = Query(None, description="Ticker to train on; defaults to config"),
     background_tasks: BackgroundTasks = BackgroundTasks(),
 ):
     """Start background training for an oscillator standalone."""
@@ -703,17 +800,13 @@ async def start_oscillator_training(
 
             # 1. Fetch data
             TRAINING_STATE["logs"].append("[SYSTEM] Fetching market data...")
-            ohlcv_df = get_ohlcv(fetch_bitcoin_data(
-                ticker_primary=config.TICKER_PRIMARY,
-                ticker_fallback=config.TICKER_FALLBACK,
-                start=config.DEFAULT_START_DATE,
-                interval=config.DEFAULT_INTERVAL,
-            ))
+            ohlcv_df = _fetch_prices(ticker)
             
             # Load Primary Model
             TRAINING_STATE["logs"].append(f"[SYSTEM] Loading primary model: {primary_model_name}...")
             model_path = os.path.join(config.MODEL_SAVE_DIR, primary_model_name)
             temp_model = tf.keras.models.load_model(model_path, compile=False)
+            primary_predictor, arch_type, dual_stream = wrap_loaded_model(temp_model, primary_model_name)
             
             seq_len = config.SEQUENCE_LENGTH
             try:
@@ -723,46 +816,17 @@ async def start_oscillator_training(
             except Exception as e:
                 pass
                 
-            if temp_model.name == "MTLQuaternionPredictor":
-                arch_type = "mtl"
-            elif temp_model.name == "ExtendedMTLPredictor":
-                arch_type = "extended_mtl"
-            else:
-                arch_type = "lstm"
-                
-            primary_predictor = build_primary_model(arch_type)
-            primary_predictor.model = temp_model
-            
             # Prepare data
             TRAINING_STATE["logs"].append("[SYSTEM] Preparing data for residuals...")
-            if arch_type == "extended_mtl":
-                data = prepare_extended_training_data(
-                    ohlcv_df, sequence_length=seq_len, train_split=config.TRAIN_TEST_SPLIT
-                )
-                X_all = [
-                    np.concatenate([data["X_train"][0], data["X_test"][0]], axis=0),
-                    np.concatenate([data["X_train"][1], data["X_test"][1]], axis=0),
-                    np.concatenate([data["X_train"][2], data["X_test"][2]], axis=0)
-                ]
-                y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                ctx_X_all = None
-            else:
-                data = prepare_training_data(
-                    ohlcv_df, sequence_length=seq_len, train_split=config.TRAIN_TEST_SPLIT,
-                    use_path_deltas=False, dual_stream=True,
-                    volume_ma_window=config.VOLUME_MA_WINDOW if config.DUAL_STREAM else 20
-                )
-                X_all = np.concatenate([data["X_train"], data["X_test"]], axis=0)
-                if isinstance(data["y_train"], dict):
-                    y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                else:
-                    y_all = np.concatenate([data["y_train"], data["y_test"]], axis=0)
-                ctx_X_all = np.concatenate([data["ctx_X_train"], data["ctx_X_test"]], axis=0)
+            sentiment_df = None
+            if uses_sentiment(temp_model):
+                ohlcv_df, sentiment_df = _news_window(ohlcv_df, ticker)
+            data = _prepare(ohlcv_df, arch_type, seq_len, dual_stream, sentiment_df)
                 
             # Compute Residuals
             TRAINING_STATE["logs"].append("[OSCILLATOR] Computing residuals...")
             residuals, pred_q = compute_residuals(
-                primary_predictor, X_all, y_all, data["scaler"], ctx_X_test=ctx_X_all
+                primary_predictor, scaler=data["scaler"], **stack_train_test(data)
             )
             
             if oscillator_type == "self_learning":
@@ -862,6 +926,8 @@ async def start_training(
     model_name: Optional[str] = Query("best_model", description="Base name for saved models"),
     model_type: Optional[str] = Query(None, description="Model architecture type"),
     oscillator_type: Optional[str] = Query("residual", description="Oscillator architecture type"),
+    ticker: Optional[str] = Query(None, description="Ticker to train on; defaults to config"),
+    sentiment: bool = False,
 ):
     """Start background training for both primary and oscillator models."""
     if TRAINING_STATE["is_training"]:
@@ -885,31 +951,21 @@ async def start_training(
 
             # 1. Fetch data
             TRAINING_STATE["logs"].append("[SYSTEM] Fetching market data...")
-            ohlcv_df = get_ohlcv(fetch_bitcoin_data(
-                ticker_primary=config.TICKER_PRIMARY,
-                ticker_fallback=config.TICKER_FALLBACK,
-                start=config.DEFAULT_START_DATE,
-                interval=config.DEFAULT_INTERVAL,
-            ))
+            ohlcv_df = _fetch_prices(ticker)
             TRAINING_STATE["logs"].append(f"[SYSTEM] Data loaded: {len(ohlcv_df)} data points")
 
             # 2. Prepare training data
             TRAINING_STATE["logs"].append("[SYSTEM] Preparing training sequences...")
-            if arch_type == "extended_mtl":
-                data = prepare_extended_training_data(
-                    ohlcv_df,
-                    sequence_length=config.SEQUENCE_LENGTH,
-                    train_split=config.TRAIN_TEST_SPLIT,
+            sentiment_df = None
+            if sentiment:
+                ohlcv_df, sentiment_df = _news_window(ohlcv_df, ticker)
+                TRAINING_STATE["logs"].append(
+                    f"[SYSTEM] Using news sentiment: {len(ohlcv_df)} days, "
+                    f"up to {ohlcv_df.index[-1]:%Y-%m-%d}"
                 )
-            else:
-                data = prepare_training_data(
-                    ohlcv_df,
-                    sequence_length=config.SEQUENCE_LENGTH,
-                    train_split=config.TRAIN_TEST_SPLIT,
-                    use_path_deltas=False,
-                    dual_stream=config.DUAL_STREAM,
-                    volume_ma_window=config.VOLUME_MA_WINDOW if config.DUAL_STREAM else 20,
-                )
+            data = _prepare(
+                ohlcv_df, arch_type, config.SEQUENCE_LENGTH, config.DUAL_STREAM, sentiment_df
+            )
             info = data["encoding_info"]
             TRAINING_STATE["logs"].append(
                 f"[SYSTEM] Sequences ready — Train: {info['train_samples']}, Test: {info['test_samples']}"
@@ -917,7 +973,7 @@ async def start_training(
 
             # 3. Build primary model
             TRAINING_STATE["logs"].append("[SYSTEM] Building primary model...")
-            predictor = build_primary_model(arch_type)
+            predictor = build_primary_model(arch_type, sentiment=sentiment)
             params = predictor.model.count_params()
             TRAINING_STATE["logs"].append(f"[SYSTEM] Model built — {params:,} parameters")
 
@@ -956,24 +1012,8 @@ async def start_training(
             TRAINING_STATE["total_epochs"] = osc_epochs
             TRAINING_STATE["logs"].append("[OSCILLATOR] Computing residuals...")
 
-            if arch_type == "extended_mtl":
-                X_all = [
-                    np.concatenate([data["X_train"][0], data["X_test"][0]], axis=0),
-                    np.concatenate([data["X_train"][1], data["X_test"][1]], axis=0),
-                    np.concatenate([data["X_train"][2], data["X_test"][2]], axis=0)
-                ]
-                y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                ctx_X_all = None
-            else:
-                X_all = np.concatenate([data["X_train"], data["X_test"]], axis=0)
-                if isinstance(data["y_train"], dict):
-                    y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-                else:
-                    y_all = np.concatenate([data["y_train"], data["y_test"]], axis=0)
-                ctx_X_all = np.concatenate([data["ctx_X_train"], data["ctx_X_test"]], axis=0) if use_dual else None
-
             residuals, pred_q = compute_residuals(
-                predictor, X_all, y_all, data["scaler"], ctx_X_test=ctx_X_all
+                predictor, scaler=data["scaler"], **stack_train_test(data)
             )
 
             if osc_arch_type == "self_learning":
@@ -1180,6 +1220,12 @@ async def serve_frontend(request: Request, full_path: str):
     if full_path.startswith("api/"):
         raise HTTPException(status_code=404, detail="API route not found")
         
+    # Fonts and icons sit beside index.html; never serve anything outside the build.
+    static_root = os.path.realpath(STATIC_DIR)
+    asset_path = os.path.realpath(os.path.join(static_root, full_path))
+    if asset_path.startswith(static_root + os.sep) and os.path.isfile(asset_path):
+        return FileResponse(asset_path)
+
     index_path = os.path.join(STATIC_DIR, "index.html")
     if os.path.exists(index_path):
         with open(index_path, "r", encoding="utf-8") as f:

@@ -30,7 +30,12 @@ def prepare_oscillator_training_data(
     logger.info("Preparing data for Self-Learning Oscillator.")
     
     # Scale raw prices
-    scaled_data, scaler = quaternion_encoder.encode_dataframe(df)
+    # Window i targets row i + sequence_length + 1.  Fit the scaler only up to
+    # the last row that a training sample touches.
+    split_idx = int((len(df) - sequence_length - 1) * train_split)
+    scaled_data, scaler = quaternion_encoder.encode_dataframe(
+        df, fit_rows=sequence_length + 1 + split_idx
+    )
     
     # Calculate price changes (momentum)
     # We use scaled close prices (w-component, index 0)
@@ -61,8 +66,6 @@ def prepare_oscillator_training_data(
     X_price = np.array(X_price, dtype=np.float32)
     X_q = np.array(X_q, dtype=np.float32)
     y_target = np.array(y_target, dtype=np.float32)
-    
-    split_idx = int(len(X_price) * train_split)
     
     logger.info(f"Generated {len(X_price)} samples for Self-Learning Oscillator.")
     

@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 
 import keras
 
+from config import MODEL_TARGET_SUFFIX
+
 @keras.saving.register_keras_serializable()
 def directional_momentum_loss(y_true, y_pred):
     """
@@ -96,7 +98,7 @@ class ResidualOscillator:
         # Output strictly in [-1, 1] using tanh
         output = Dense(1, activation="tanh", name="oscillator_out")(dense)
         
-        model = Model(inputs=[res_input, q_input], outputs=output, name="ResidualOscillator")
+        model = Model(inputs=[res_input, q_input], outputs=output, name="ResidualOscillator" + MODEL_TARGET_SUFFIX)
         
         optimizer = Adam(learning_rate=self.learning_rate)
         # We use the custom directional momentum loss
@@ -201,7 +203,7 @@ class ClassificationOscillator(ResidualOscillator):
         # 3 classes: 0 (Sell), 1 (Hold), 2 (Buy)
         output = Dense(3, activation="softmax", name="oscillator_out")(dense)
         
-        model = Model(inputs=[res_input, q_input], outputs=output, name="ClassificationOscillator")
+        model = Model(inputs=[res_input, q_input], outputs=output, name="ClassificationOscillator" + MODEL_TARGET_SUFFIX)
         optimizer = Adam(learning_rate=self.learning_rate)
         model.compile(
             optimizer=optimizer,
@@ -272,7 +274,7 @@ class ThresholdOscillator(ResidualOscillator):
         osc_val = Dense(1, activation="tanh", name="raw_oscillator")(dense)
         output = DynamicThresholdLayer(name="oscillator_out")(osc_val)
         
-        model = Model(inputs=[res_input, q_input], outputs=output, name="ThresholdOscillator")
+        model = Model(inputs=[res_input, q_input], outputs=output, name="ThresholdOscillator" + MODEL_TARGET_SUFFIX)
         optimizer = Adam(learning_rate=self.learning_rate)
         model.compile(
             optimizer=optimizer,
@@ -330,7 +332,7 @@ class SelfLearningOscillator(ResidualOscillator):
         osc_val = Dense(1, activation="tanh", name="raw_oscillator")(dense)
         output = DynamicThresholdLayer(name="oscillator_out")(osc_val)
         
-        model = Model(inputs=[price_input, q_input], outputs=output, name="SelfLearningOscillator")
+        model = Model(inputs=[price_input, q_input], outputs=output, name="SelfLearningOscillator" + MODEL_TARGET_SUFFIX)
         optimizer = Adam(learning_rate=self.learning_rate)
         model.compile(
             optimizer=optimizer,

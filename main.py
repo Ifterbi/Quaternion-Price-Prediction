@@ -23,13 +23,15 @@ from data_fetcher import fetch_bitcoin_data, get_ohlcv
 from quaternion_encoder import (
     encode_dataframe,
     decode_quaternion_to_price,
+    predict_states,
+    stack_train_test,
     compute_quaternion_path,
     compute_context_features,
     prepare_training_data,
     compute_residuals,
     prepare_oscillator_data,
 )
-from model_factory import build_primary_model
+from model_factory import build_primary_model, check_model_target, primary_model_type
 from signal_model import ResidualOscillator
 import extended_encoder
 from extended_signal_model import FeedbackOscillator, ExtendedPipeline
@@ -37,6 +39,8 @@ from model_analysis import (
     simulate_autoregressive,
     simulate_teacher_forcing,
     analyze_errors,
+    persistence_baseline,
+    skill_score,
     plot_results,
     plot_oscillator_signals,
 )
@@ -88,7 +92,7 @@ def encode_data(df):
     scaled_data, scaler = encode_dataframe(df)
 
     print(f"\n  Quaternion data shape: {scaled_data.shape}")
-    print(f"  Components: [w=open, x=high, y=low, z=volume]")
+    print(f"  Components: [w=close, x=high, y=low, z=volume]")
     print(f"  Scaled range: [{scaled_data.min():.4f}, {scaled_data.max():.4f}]")
     print(f"\n  First 3 quaternion samples:")
     for i in range(min(3, len(scaled_data))):
@@ -237,18 +241,18 @@ def run_analysis(predictor, data, df):
 
     scaler = data["scaler"]
     X_test = data["X_test"]
-    y_test = data["y_test"]
+    target_rows = data["test_target_rows"]
+    q_current = data.get("q_current_test")
     ctx_X_test = data.get("ctx_X_test") if use_dual else None
 
     # 1. Get actual prices for test set
-    if isinstance(y_test, dict):
-        actual_prices = decode_quaternion_to_price(y_test["out_main"], scaler)
-    else:
-        actual_prices = decode_quaternion_to_price(y_test, scaler)
+    close = df["Close"].to_numpy(dtype=float)
+    actual_prices = close[target_rows]
+    baseline_prices = persistence_baseline(close, target_rows)
 
     # 2. Teacher-forcing simulation
     preds_tf = simulate_teacher_forcing(
-        predictor, scaler, X_test, ctx_X_test=ctx_X_test,
+        predictor, scaler, X_test, ctx_X_test=ctx_X_test, q_current=q_current,
     )
 
     # 3. Pure auto-regressive simulation
@@ -267,13 +271,21 @@ def run_analysis(predictor, data, df):
     preds_ar = simulate_autoregressive(
         predictor, scaler, initial_seq, n_steps=len(X_test[0]) if isinstance(X_test, list) else len(X_test),
         initial_context=initial_ctx,
+        initial_state=q_current[0:1] if q_current is not None else None,
     )
 
     # 4. Error Analysis
+    print("\n  Baseline Errors (copy today's close):")
+    for k, v in analyze_errors(actual_prices, baseline_prices).items():
+        print(f"    {k}: {v:.4f}")
+
     print("\n  Teacher-Forcing Errors:")
     metrics_tf = analyze_errors(actual_prices, preds_tf)
     for k, v in metrics_tf.items():
         print(f"    {k}: {v:.4f}")
+
+    skill = skill_score(actual_prices, preds_tf, baseline_prices)
+    print(f"    Skill vs baseline: {skill:+.1%} ({'beats' if skill > 0 else 'does not beat'} the baseline)")
 
     print("\n  Auto-Regressive Errors:")
     metrics_ar = analyze_errors(actual_prices, preds_ar)
@@ -282,8 +294,7 @@ def run_analysis(predictor, data, df):
 
     # 5. Plot results
     # Get the corresponding dates for the test set
-    n_test_samples = len(X_test[0]) if isinstance(X_test, list) else len(X_test)
-    test_dates = df.index[-n_test_samples:]
+    test_dates = df.index[target_rows]
 
     plot_results(test_dates, actual_prices, preds_ar, preds_tf)
     print(f"\n  Visualizations saved to '{config.VISUALIZATION_DIR}/'")
@@ -323,7 +334,7 @@ def train_custom_model(epochs: int, model_type: str = "lstm", save_path: str = "
     )
 
     # Force save the final epoch model as well
-    predictor.save_model(save_path.replace('.keras', '_final.keras'))
+    predictor.model.save(save_path.replace('.keras', '_final.keras'))
 
     # Run analysis
     run_analysis(predictor, data, df)
@@ -344,26 +355,10 @@ def train_oscillator_model(primary_predictor, data, ohlcv_df, osc_arch_type="res
     
     # 1. Compute residuals over the entire dataset
     # The oscillator learns to predict the error of the primary model
-    if isinstance(data["X_train"], list) and len(data["X_train"]) == 3:
-        # Extended MTL uses a list of 3 inputs
-        X_all = [
-            np.concatenate([data["X_train"][0], data["X_test"][0]], axis=0),
-            np.concatenate([data["X_train"][1], data["X_test"][1]], axis=0),
-            np.concatenate([data["X_train"][2], data["X_test"][2]], axis=0)
-        ]
-        y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-        ctx_X_all = None
-        is_extended = True
-    else:
-        X_all = np.concatenate([data["X_train"], data["X_test"]], axis=0)
-        if isinstance(data["y_train"], dict):
-            y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-        else:
-            y_all = np.concatenate([data["y_train"], data["y_test"]], axis=0)
-        ctx_X_all = np.concatenate([data["ctx_X_train"], data["ctx_X_test"]], axis=0) if config.DUAL_STREAM else None
-        is_extended = False
-    
-    residuals, pred_q = compute_residuals(primary_predictor, X_all, y_all, data["scaler"], ctx_X_test=ctx_X_all)
+    is_extended = isinstance(data["X_train"], list)
+    residuals, pred_q = compute_residuals(
+        primary_predictor, scaler=data["scaler"], **stack_train_test(data)
+    )
     
     # 2. Prepare sequences of residuals
     osc_data = prepare_oscillator_data(
@@ -460,39 +455,18 @@ def get_next_oscillator_signal(primary_predictor, oscillator, data, df):
     # 2. The primary model's prediction for tomorrow
     
     # Run the last available window through the primary model
-    if isinstance(data["X_test"], list) and len(data["X_test"]) == 3:
-        model_input = [
-            data["X_test"][0][-1:],
-            data["X_test"][1][-1:],
-            data["X_test"][2][-1:]
-        ]
+    if isinstance(data["X_test"], list):
+        last_X = [x[-1:] for x in data["X_test"]]
     else:
-        last_x = data["X_test"][-1:] # Shape (1, 60, 4)
-        last_ctx = data["ctx_X_test"][-1:] if config.DUAL_STREAM else None
-        model_input = [last_x, last_ctx] if last_ctx is not None else last_x
-        
-    next_q = primary_predictor.predict(model_input) # Shape (1, 4)
+        last_X = data["X_test"][-1:]
+    last_ctx = data["ctx_X_test"][-1:] if "ctx_X_test" in data else None
+    last_q = data["q_current_test"][-1:] if data.get("q_current_test") is not None else None
+    next_q = predict_states(primary_predictor, last_X, last_ctx, last_q)  # Shape (1, 4)
     
-    # Get recent residuals
-    # We'll just grab the most recent residuals from the training/test set
-    # Using the test set residuals we already computed
-    if isinstance(data["X_train"], list) and len(data["X_train"]) == 3:
-        X_all = [
-            np.concatenate([data["X_train"][0], data["X_test"][0]], axis=0),
-            np.concatenate([data["X_train"][1], data["X_test"][1]], axis=0),
-            np.concatenate([data["X_train"][2], data["X_test"][2]], axis=0)
-        ]
-        y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-        ctx_X_all = None
-    else:
-        X_all = np.concatenate([data["X_train"], data["X_test"]], axis=0)
-        if isinstance(data["y_train"], dict):
-            y_all = np.concatenate([data["y_train"]["out_main"], data["y_test"]["out_main"]], axis=0)
-        else:
-            y_all = np.concatenate([data["y_train"], data["y_test"]], axis=0)
-        ctx_X_all = np.concatenate([data["ctx_X_train"], data["ctx_X_test"]], axis=0) if config.DUAL_STREAM else None
-    
-    residuals, _ = compute_residuals(primary_predictor, X_all, y_all, data["scaler"], ctx_X_test=ctx_X_all)
+    # Get recent residuals from the training/test set
+    residuals, _ = compute_residuals(
+        primary_predictor, scaler=data["scaler"], **stack_train_test(data)
+    )
     
     recent_residuals = residuals[-config.OSCILLATOR_SEQ_LEN:]
     recent_residuals = recent_residuals.reshape(1, config.OSCILLATOR_SEQ_LEN, 1).astype(np.float32)
@@ -601,12 +575,12 @@ if __name__ == "__main__":
             
         temp_model = tf.keras.models.load_model(model_path, compile=False)
         
-        if temp_model.name == "MTLQuaternionPredictor":
-            arch_type = "mtl"
-        elif temp_model.name == "ExtendedMTLPredictor":
-            arch_type = "extended_mtl"
-        else:
-            arch_type = "lstm"
+        try:
+            check_model_target(temp_model, args.primary_model)
+        except ValueError as e:
+            print(f"Error: {e}")
+            sys.exit(1)
+        arch_type = primary_model_type(temp_model)
             
         primary_predictor = build_primary_model(arch_type)
         primary_predictor.model = temp_model

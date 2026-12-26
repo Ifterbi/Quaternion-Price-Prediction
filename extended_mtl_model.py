@@ -8,13 +8,14 @@ It also includes an integrated feedback loop mechanism for trading signals.
 
 import tensorflow as tf
 from tensorflow.keras.models import Model
-from tensorflow.keras.layers import Input, Dense, Concatenate, Layer
+from tensorflow.keras.layers import Add, Input, Dense, Concatenate, Layer
 import logging
 from typing import Optional, Dict
 import numpy as np
 
 # Import the base class
 import mtl_model
+from config import MODEL_TARGET_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,7 @@ class ExtendedMTLPredictor(mtl_model.MultiTaskQuaternionPredictor):
             "out_main": 1.0
         })
         kwargs["loss_weights"] = loss_weights
+        self.n_context_features = kwargs.pop("n_context_features", 5)
         super().__init__(*args, **kwargs)
 
     def build_model(self) -> Model:
@@ -72,7 +74,7 @@ class ExtendedMTLPredictor(mtl_model.MultiTaskQuaternionPredictor):
 
         # --- 1. Inputs ---
         seq_input = Input(shape=(self.sequence_length, self.n_features), name="quaternion_seq_input")
-        ctx_input = Input(shape=(self.sequence_length, 5), name="context_input")
+        ctx_input = Input(shape=(self.sequence_length, self.n_context_features), name="context_input")
         q_current = Input(shape=(4,), name="current_quaternion")
 
         # --- 2. Shared Trunk ---
@@ -102,21 +104,23 @@ class ExtendedMTLPredictor(mtl_model.MultiTaskQuaternionPredictor):
         # Form the rotation quaternion Q_rot
         q_rot = Concatenate(name="q_rot_synthesis")([mom_w, mom_x, mom_y, mom_z])
         
-        # Feature Injection: Concatenate Q_rot with shared_state and Q_current
-        # We let the network learn how to apply the predicted momentum to the current state
-        injected_features = Concatenate(name="momentum_injection")([shared_state, q_current, q_rot])
+        # Feature Injection: Concatenate Q_rot with shared_state
+        injected_features = Concatenate(name="momentum_injection")([shared_state, q_rot])
         
         # Process the injected features through a dense layer
         h_main = Dense(self.aux_dense_units, activation="relu", name="dense_main_fusion")(injected_features)
         
-        # Final absolute prediction out_main
-        out_main = Dense(4, activation="linear", name="out_main")(h_main)
+        # Predict the change from the current state, not the state itself.  A
+        # network that outputs price levels can't follow prices above those it
+        # was trained on.  Zero weights start it at "no change".
+        change = Dense(4, activation="linear", kernel_initializer="zeros", name="main_change")(h_main)
+        out_main = Add(name="out_main")([q_current, change])
 
         # --- Model Assembly & Compilation ---
         model = Model(
             inputs=[seq_input, ctx_input, q_current],
             outputs=[mom_w, mom_x, mom_y, mom_z, out_main],
-            name="ExtendedMTLPredictor"
+            name="ExtendedMTLPredictor" + MODEL_TARGET_SUFFIX
         )
 
         optimizer = tf.keras.optimizers.Adam(learning_rate=self.learning_rate)

@@ -20,19 +20,32 @@ def prepare_extended_training_data(
     sequence_length: int = 60,
     train_split: float = 0.8,
     volume_ma_window: int = 20,
+    extra_context: Optional[pd.DataFrame] = None,
 ) -> Dict:
     """
     Prepare data for the Extended MTL model.
     
-    The targets for the 4 auxiliary heads will be the momentums of O, H, L, V.
+    The targets for the 4 auxiliary heads will be the momentums of C, H, L, V.
     The main model input will be the historical quaternion sequences and context,
     plus the *current* state quaternion Q_t so that the model can apply the predicted
     momentum rotation to it to find Q_{t+1}.
+
+    ``extra_context`` adds context columns, as in ``prepare_training_data``.
     """
     logger.info("Preparing extended training data for momentum-based rotation model.")
     
     # 1. Base encodings (Scale raw prices to [0, 1])
-    scaled_data, scaler = quaternion_encoder.encode_dataframe(df)
+    # Window i predicts row i + sequence_length.  Fit the scaler only up to the
+    # last row that a training sample touches.
+    n_sequences = len(df) - sequence_length
+    if n_sequences < 2:
+        raise ValueError(
+            f"Not enough data ({len(df)} rows) for sequence length {sequence_length}."
+        )
+    split_idx = int(n_sequences * train_split)
+    scaled_data, scaler = quaternion_encoder.encode_dataframe(
+        df, fit_rows=sequence_length + split_idx
+    )
     
     # Calculate momentums (rate of change of scaled values)
     # momentum[t] = scaled_data[t+1] - scaled_data[t]
@@ -42,6 +55,7 @@ def prepare_extended_training_data(
     
     # Calculate context features
     ctx_raw = quaternion_encoder.compute_context_features(df, volume_ma_window=volume_ma_window)
+    ctx_raw = quaternion_encoder.add_context(ctx_raw, df, extra_context)
     
     # Sliding window generation
     X_seq = []      # Historical quaternions
@@ -50,8 +64,7 @@ def prepare_extended_training_data(
     y_mom = []      # Momentum targets for t+1
     y_next = []     # Actual Q_{t+1} (for the main head MSE loss)
     
-    n_samples = len(scaled_data)
-    for i in range(n_samples - sequence_length - 1):
+    for i in range(n_sequences):
         # Sequence up to t
         seq = scaled_data[i : i + sequence_length]
         ctx = ctx_raw[i : i + sequence_length]
@@ -74,9 +87,6 @@ def prepare_extended_training_data(
     X_current = np.array(X_current, dtype=np.float32)
     y_mom = np.array(y_mom, dtype=np.float32)
     y_next = np.array(y_next, dtype=np.float32)
-    
-    # Train/Test Split
-    split_idx = int(len(X_seq) * train_split)
     
     # Context scaling on train set
     context_scaler = MinMaxScaler(feature_range=(0, 1))
@@ -104,10 +114,13 @@ def prepare_extended_training_data(
             "mom_z": y_mom[split_idx:, 3:4],
             "out_main": y_next[split_idx:]
         },
+        "q_next_train": y_next[:split_idx],
+        "q_next_test": y_next[split_idx:],
+        "test_target_rows": sequence_length + np.arange(split_idx, n_sequences),
         "scaler": scaler,
         "context_scaler": context_scaler,
         "encoding_info": {
             "train_samples": split_idx,
-            "test_samples": len(df) - split_idx
+            "test_samples": n_sequences - split_idx
         }
     }

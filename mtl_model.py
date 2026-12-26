@@ -3,12 +3,12 @@ Multi-Task Learning (MTL) Quaternion LSTM Price Predictor.
 
 This module provides the ``MultiTaskQuaternionPredictor`` class, a neural network
 that leverages Multi-Task Learning to independently optimize the prediction of 
-individual quaternion components (e.g., Open, High, Low, Volume) while simultaneously
+individual quaternion components (Close, High, Low, Volume) while simultaneously
 learning their cross-correlations to predict a final quaternion rotation.
 
 Architecture:
     Shared Trunk (LSTM) -> Maintains early cross-correlation
-        ├── Head W (Dense) -> Predicts scalar component (e.g., Open price)
+        ├── Head W (Dense) -> Predicts scalar component (Close price)
         ├── Head X (Dense) -> Predicts 1st imaginary component
         ├── Head Y (Dense) -> Predicts 2nd imaginary component
         ├── Head Z (Dense) -> Predicts 3rd imaginary component
@@ -25,6 +25,8 @@ import os
 import logging
 from typing import Optional, Tuple, Dict
 from io import StringIO
+
+from config import MODEL_TARGET_SUFFIX
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +63,7 @@ class MultiTaskQuaternionPredictor:
         # Default loss weights favor the main rotation prediction while still 
         # heavily regularizing via the individual component mechanics.
         self.loss_weights = loss_weights or {
-            "out_w": 0.1,  # Scalar component (e.g., Open)
+            "out_w": 0.1,  # Scalar component (Close)
             "out_x": 0.1,  # 1st Imaginary (e.g., High)
             "out_y": 0.1,  # 2nd Imaginary (e.g., Low)
             "out_z": 0.1,  # 3rd Imaginary (e.g., Volume)
@@ -94,7 +96,7 @@ class MultiTaskQuaternionPredictor:
         shared_state = Dropout(self.dropout_rate, name="shared_dropout_2")(shared_state)
 
         # --- 2. Auxiliary Heads (Component Specialization) ---
-        # W Head (Scalar / Open Price)
+        # W Head (Scalar / Close Price)
         h_w = Dense(self.aux_dense_units, activation="relu", name="dense_w")(shared_state)
         out_w = Dense(1, activation="linear", name="out_w")(h_w)
         
@@ -121,7 +123,7 @@ class MultiTaskQuaternionPredictor:
         model = Model(
             inputs=inputs,
             outputs=[out_w, out_x, out_y, out_z, out_main],
-            name="MTLQuaternionPredictor"
+            name="MTLQuaternionPredictor" + MODEL_TARGET_SUFFIX
         )
 
         optimizer = Adam(learning_rate=self.learning_rate)
@@ -178,7 +180,7 @@ class MultiTaskQuaternionPredictor:
 
         # Prepare the dictionary of targets matching the layer names
         y_dict = {
-            "out_w": y[:, 0:1], # Scalar component (Open)
+            "out_w": y[:, 0:1], # Scalar component (Close)
             "out_x": y[:, 1:2], # Imaginary x
             "out_y": y[:, 2:3], # Imaginary y
             "out_z": y[:, 3:4], # Imaginary z
@@ -201,6 +203,7 @@ class MultiTaskQuaternionPredictor:
         validation_split: float = 0.1,
         save_best: bool = True,
         model_path: str = "saved_models/mtl_best_model.keras",
+        callbacks: Optional[list] = None,
     ) -> tf.keras.callbacks.History:
         """Train the MTL LSTM model."""
         if self.model is None:
@@ -215,16 +218,19 @@ class MultiTaskQuaternionPredictor:
             epochs, batch_size
         )
 
-        callbacks = [
+        fit_callbacks = [
             EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True, verbose=1),
             ReduceLROnPlateau(monitor="val_loss", factor=0.5, patience=5, min_lr=1e-6, verbose=1),
         ]
 
         if save_best:
             os.makedirs(os.path.dirname(model_path), exist_ok=True)
-            callbacks.append(
+            fit_callbacks.append(
                 ModelCheckpoint(filepath=model_path, monitor="val_loss", save_best_only=True, verbose=1)
             )
+
+        if callbacks:
+            fit_callbacks.extend(callbacks)
 
         y_train_dict = {
             "out_w": y_train[:, 0:1],
@@ -240,7 +246,7 @@ class MultiTaskQuaternionPredictor:
             epochs=epochs,
             batch_size=batch_size,
             validation_split=validation_split,
-            callbacks=callbacks,
+            callbacks=fit_callbacks,
             verbose=1,
         )
 
