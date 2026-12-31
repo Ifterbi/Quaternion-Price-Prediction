@@ -30,7 +30,9 @@ from fastapi.responses import HTMLResponse, FileResponse, JSONResponse
 from pydantic import BaseModel
 
 # Project modules
+import anomaly_oscillator
 import config
+import momentum_sizing
 from data_fetcher import fetch_bitcoin_data, get_ohlcv
 from quaternion_encoder import (
     encode_dataframe,
@@ -43,6 +45,10 @@ from quaternion_encoder import (
 )
 from extended_encoder import prepare_extended_training_data
 from oscillator_data import prepare_oscillator_training_data
+from price_bounds import daily_bands
+from risk_plan import horizons, likely_range, range_score, risk_plan
+from rules_oscillator import BUY, live_oscillator, trade, trading_results
+from trading_rules import RULES, compute_lines, compute_positions, daily_profit, year_length, yearly_figures
 from model_factory import (
     base_model_name,
     build_primary_model,
@@ -357,7 +363,7 @@ class UnknownTicker(ValueError):
     """Yahoo Finance has no prices for the requested ticker."""
 
 
-def _fetch_prices(ticker: Optional[str] = None):
+def _fetch_prices(ticker: Optional[str] = None, start: Optional[str] = None):
     """
     Daily candles for ``ticker``, or for the configured ticker if none is given.
 
@@ -368,7 +374,7 @@ def _fetch_prices(ticker: Optional[str] = None):
         return get_ohlcv(fetch_bitcoin_data(
             ticker_primary=ticker or config.TICKER_PRIMARY,
             ticker_fallback=ticker or config.TICKER_FALLBACK,
-            start=config.DEFAULT_START_DATE,
+            start=start or config.DEFAULT_START_DATE,
             interval=config.DEFAULT_INTERVAL,
         ))
     except ValueError as e:
@@ -383,6 +389,26 @@ def _news_window(ohlcv_df, ticker: Optional[str] = None):
     if symbol != config.NEWS_TICKER:
         raise ValueError(f"Sentiment models use Bitcoin news, so they can't be used on {symbol}.")
     return news_candles(ohlcv_df)
+
+
+def _price_bands(candles, index) -> Optional[dict]:
+    """
+    Each charted day's expected high and low, forecast the day before, and the
+    days with a pattern worth a marker.  None without about two years of history.
+    """
+    if config.DEFAULT_INTERVAL != "1d":
+        return None
+    bands = daily_bands(candles).reindex(index)
+    if bands["band_high"].isna().all():
+        return None
+    # A marker depends on the close, so an unfinished day can't have one yet.
+    finished = index < pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    return {
+        **{side: [None if pd.isna(v) else round(float(v), 4) for v in bands[f"band_{side}"]]
+           for side in ("high", "low")},
+        "above": np.flatnonzero((bands["strong"] == True) & finished).tolist(),  # noqa: E712 (may be NaN)
+        "below": np.flatnonzero((bands["weak"] == True) & finished).tolist(),  # noqa: E712
+    }
 
 
 def _prepare(ohlcv_df, arch_type: str, seq_len: int, dual_stream: bool, sentiment=None):
@@ -417,6 +443,7 @@ async def get_prediction_data(
     try:
         # 1. Fetch OHLCV data
         ohlcv_df = _fetch_prices(ticker)
+        candles = ohlcv_df  # Full history, even if the chart ends with the news.
 
         if not models:
             models = [ACTIVE_MODELS["primary"]]
@@ -709,6 +736,7 @@ async def get_prediction_data(
                 "predicted_prices": [round(float(p), 4) for p in baseline_prices],
                 "metrics": _metrics(actual_prices, baseline_prices),
             },
+            "bands": _price_bands(candles, test_dates),
             "skipped_models": skipped_models,
             "oscillator_error": oscillator_error,
             "signals": signals,
@@ -722,6 +750,188 @@ async def get_prediction_data(
     except Exception as e:
         logger.exception("Inference failed")
         return JSONResponse(status_code=500, content={"error": str(e)})
+
+
+# ── Trading Rules (display only) ──────────────
+
+def _finished_candles(ticker: Optional[str]):
+    """All daily candles except today's, which could still change every signal."""
+    candles = _fetch_prices(ticker, start="1990-01-01")
+    return candles[candles.index < pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()]
+
+
+@app.get("/api/risk")
+def get_risk(ticker: Optional[str] = None):
+    """How far the price may move next, and a trend rule that limits losses."""
+    try:
+        if config.DEFAULT_INTERVAL != "1d":
+            raise ValueError("The risk page needs daily prices.")
+        candles = _finished_candles(ticker)
+        plan = risk_plan(candles)
+        if len(plan) < 30:
+            raise ValueError("The risk page needs about three years of daily prices.")
+    except UnknownTicker as e:
+        return JSONResponse(status_code=404, content={"error": str(e)})
+    except ValueError as e:
+        return JSONResponse(status_code=409, content={"error": str(e)})
+    except Exception as e:
+        logger.exception("Working out the risk failed")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    close = candles["Close"].astype(float)
+    # The newest position has not earned anything yet.
+    returns = (close.shift(-1) / close - 1)[plan.index].to_numpy()[:-1]
+    year = year_length(candles.index)
+
+    def number(value, digits=4):
+        return None if pd.isna(value) else round(float(value), digits)
+
+    def figures(held):
+        result = yearly_figures(daily_profit(held, returns), year)
+        return {k: number(result[k], 2) for k in ("yearly_return", "worst_fall")}
+
+    ahead = {}
+    for name, days in horizons(candles.index).items():
+        edges = likely_range(candles, days)
+        ahead[name] = {
+            "high": number(edges["high"].iloc[-1]), "low": number(edges["low"].iloc[-1]),
+            "inside": number(range_score(candles, days, True)["inside"].mean() * 100, 1),
+        }
+        if days == 1:  # Each charted day shows the range set at the close before it.
+            charted = edges.shift(1).loc[plan.index]
+    return {
+        "ticker": ticker or config.TICKER_PRIMARY,
+        "dates": plan.index.strftime("%Y-%m-%d").tolist(),
+        "actual_prices": [number(p) for p in close[plan.index]],
+        "average": [number(p) for p in plan["average"]],
+        "range": {side: [number(p) for p in charted[side]] for side in ("high", "low")},
+        "ahead": ahead,
+        "against_usual": number(plan["expected"].iloc[-1] / plan["usual"].iloc[-1], 2),
+        "positions": plan["trend"].astype(int).tolist(),
+        "results": {"rule": figures(plan["trend"].to_numpy()[:-1]), "hold": figures(np.ones(len(returns)))},
+    }
+
+
+def _oscillator_reply(ticker: Optional[str], run):
+    """Prices, signals and trades of a built-in oscillator.
+
+    *run* takes the candles and the ticker, and gives the oscillator and its
+    positions, plus a dict of extra daily values to send along.
+    """
+    symbol = ticker or config.TICKER_PRIMARY
+    try:
+        candles = _finished_candles(symbol)
+        oscillator, position, extra = run(candles, symbol)
+    except UnknownTicker as e:
+        return JSONResponse(status_code=404, content={"error": str(e)})
+    except ValueError as e:
+        return JSONResponse(status_code=409, content={"error": str(e)})
+    except Exception as e:
+        logger.exception("Running the oscillator failed")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    close = candles["Close"].astype(float)
+    # The newest position has not earned anything yet.
+    returns = (close.shift(-1) / close - 1)[oscillator.index].to_numpy()[:-1]
+    year = year_length(candles.index)
+
+    def figures(held):
+        return {k: round(float(v), 2) for k, v in trading_results(held[:-1], returns, year).items()}
+
+    return {
+        "ticker": symbol,
+        "dates": oscillator.index.strftime("%Y-%m-%d").tolist(),
+        "actual_prices": [round(float(p), 4) for p in close[oscillator.index]],
+        "signals": {
+            "type": "threshold", "values": [round(float(v), 4) for v in oscillator],
+            "buy_threshold": BUY, "sell_threshold": -BUY,
+        },
+        "positions": position.astype(int).tolist(),
+        "results": {
+            "both": figures(position), "long": figures(np.maximum(position, 0)),
+            "hold": figures(np.ones(len(position))),
+        },
+        **extra,
+    }
+
+
+@app.get("/api/rules_oscillator")
+def get_rules_oscillator(ticker: Optional[str] = None):
+    """The biquaternion oscillator on days its networks never saw, and its trades."""
+    def run(candles, symbol):
+        oscillator = live_oscillator(candles, symbol)
+        oscillator = oscillator[oscillator.index.isin(candles.index)]
+        return oscillator, trade(oscillator.to_numpy()), {}
+
+    return _oscillator_reply(ticker, run)
+
+
+@app.get("/api/anomaly_oscillator")
+def get_anomaly_oscillator(ticker: Optional[str] = None):
+    """Momentum sized by the anomaly score, on days its networks never saw, and its trades."""
+    def run(candles, symbol):
+        signals = momentum_sizing.live_signals(candles, symbol)
+        signals = signals[signals.index.isin(candles.index)]
+        position = anomaly_oscillator.trade(signals["sized"].to_numpy())
+        # 0 to 100: the share of ordinary days that were less unusual.
+        return signals["sized"], position, {
+            "anomaly": (signals["anomaly"] * 100).round(1).tolist(),
+            # Average size of the next five days' move, in %, and against a usual one.
+            "expected_move": signals["move"].round(2).tolist(),
+            "against_usual": signals["size"].round(2).tolist(),
+        }
+
+    return _oscillator_reply(ticker, run)
+
+
+@app.get("/api/rules")
+async def get_rules(ticker: Optional[str] = None):
+    """Well-known trading rules on one asset: daily positions, chart lines and past results."""
+    try:
+        if config.DEFAULT_INTERVAL != "1d":
+            raise ValueError("The trading rules need daily prices.")
+        # All history: a few good or bad years make a rule look better or worse than it is.
+        candles = _finished_candles(ticker)
+        positions = compute_positions(candles).dropna()
+        if len(positions) < 30:
+            raise ValueError("The trading rules need over a year of daily prices.")
+    except UnknownTicker as e:
+        return JSONResponse(status_code=404, content={"error": str(e)})
+    except ValueError as e:
+        return JSONResponse(status_code=409, content={"error": str(e)})
+    except Exception as e:
+        logger.exception("Running the trading rules failed")
+        return JSONResponse(status_code=500, content={"error": str(e)})
+
+    close = candles["Close"].astype(float)
+    lines = compute_lines(candles).loc[positions.index]
+    # The newest position has not earned anything yet.
+    returns = (close.shift(-1) / close - 1)[positions.index].to_numpy()[:-1]
+    year = year_length(candles.index)
+
+    def figures(position):
+        result = yearly_figures(daily_profit(position, returns), year)
+        return {
+            "yearly_return": round(float(result["yearly_return"]), 2),
+            "worst_fall": round(float(result["worst_fall"]), 2),
+            "invested": round(float((position != 0).mean() * 100), 1),
+        }
+
+    return {
+        "ticker": ticker or config.TICKER_PRIMARY,
+        "dates": positions.index.strftime("%Y-%m-%d").tolist(),
+        "actual_prices": [round(float(p), 4) for p in close[positions.index]],
+        "holding": figures(np.ones(len(returns))),
+        "rules": [
+            {
+                "key": rule.key, "name": rule.name, "reading": rule.reading, "evidence": rule.evidence,
+                "positions": positions[rule.key].astype(int).tolist(),
+                "lines": [{"name": n, "prices": [round(float(p), 4) for p in lines[n]]} for n in rule.lines],
+                "figures": figures(positions[rule.key].to_numpy()[:-1]),
+            }
+            for rule in RULES
+        ],
+    }
 
 
 # ── News Sentiment (display only) ─────────────

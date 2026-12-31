@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "quaternion-app",
+      "runtimeExecutable": "C:/Users/iftie/Downloads/Quaternion-Temp/Quaternion-Price-Prediction/venv/Scripts/python.exe",
+      "runtimeArgs": ["-m", "uvicorn", "api:app", "--host", "127.0.0.1", "--port", "8000"],
+      "port": 8000
+    }
+  ]
+}

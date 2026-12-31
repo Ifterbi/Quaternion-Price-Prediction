@@ -1,9 +1,11 @@
 import { NavLink } from 'react-router-dom';
-import { Activity, Boxes, ChartLine, Newspaper, SlidersHorizontal } from 'lucide-react';
+import { Activity, Boxes, ChartLine, ListChecks, Newspaper, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 
 const PAGES = [
   { to: '/dashboard', label: 'Predict', Icon: ChartLine },
   { to: '/oscillator', label: 'Signals', Icon: Activity },
+  { to: '/rules', label: 'Rules', Icon: ListChecks },
+  { to: '/risk', label: 'Risk', Icon: ShieldCheck },
   { to: '/sentiment', label: 'Sentiment', Icon: Newspaper },
   { to: '/models', label: 'Models', Icon: Boxes },
   { to: '/training', label: 'Train', Icon: SlidersHorizontal },

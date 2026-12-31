@@ -12,8 +12,13 @@ Chart.register(
 export const PRICE_COLOR = '#338ced';
 export const MODEL_COLORS = ['#e76624', '#00a888', '#d28e05'];
 export const BASELINE_COLOR = '#8b95a5';
-const INK = '#f2f5f9';
+export const INK = '#f2f5f9';
 const MUTED = '#8b95a5';
+// What the triangles on the price chart mean.
+export const PATTERNS = {
+  above: 'Second close in a row above the band',
+  below: 'Close below a narrow band',
+};
 const AXIS_WIDTH = 68; // Same on every chart, so stacked charts line up.
 const ZONE_FILL = { buy: 'rgba(47, 207, 111, 0.13)', sell: 'rgba(255, 107, 107, 0.13)' };
 const ZONE_STRIP = { buy: '#2fcf6f', sell: '#ff6b6b' };
@@ -63,6 +68,38 @@ export const signalZones = {
       }
       i = end + 1;
     }
+    ctx.restore();
+  },
+};
+
+/** Triangles under (`above`) or over (`below`) the price on the listed days. */
+export const patternMarkers = {
+  id: 'patternMarkers',
+  afterDatasetsDraw(chart, _args, { above = [], below = [], prices }) {
+    if (!prices) return;
+    const { ctx, chartArea, scales: { x, y } } = chart;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(chartArea.left, chartArea.top, chartArea.width, chartArea.height);
+    ctx.clip();
+    ctx.fillStyle = INK;
+    ctx.strokeStyle = '#0b0e14';
+    ctx.lineWidth = 2;
+    const draw = (days, up) => days.forEach((i) => {
+      if (i < x.min || i > x.max) return;
+      const at = x.getPixelForValue(i);
+      const tip = y.getPixelForValue(prices[i]) + (up ? 9 : -9);
+      const base = tip + (up ? 9 : -9);
+      ctx.beginPath();
+      ctx.moveTo(at, tip);
+      ctx.lineTo(at + 5.5, base);
+      ctx.lineTo(at - 5.5, base);
+      ctx.closePath();
+      ctx.stroke();
+      ctx.fill();
+    });
+    draw(above, true);
+    draw(below, false);
     ctx.restore();
   },
 };

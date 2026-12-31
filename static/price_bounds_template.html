@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bitcoin price and expected range</title>
+<style>
+  :root {
+    color-scheme: light;
+    --page: #f7f7f7; --surface: #ffffff; --text: #191919; --muted: #666666; --line: #e4e4e4;
+    --price: #257de0; --band: rgba(110, 110, 110, 0.20); --band-edge: rgba(110, 110, 110, 0.55);
+    --weak: #f47230; --strong: #00b894;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      color-scheme: dark;
+      --page: #111111; --surface: #191919; --text: #efefef; --muted: #9c9c9c; --line: #2e2e2e;
+      --price: #338ced; --band: rgba(170, 170, 170, 0.20); --band-edge: rgba(170, 170, 170, 0.5);
+      --weak: #e76624; --strong: #00a888;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 20px; background: var(--page); color: var(--text); font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 1200px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0; }
+  h2 { font-size: 14px; margin: 0 0 6px; }
+  p { margin: 4px 0 14px; color: var(--muted); max-width: 75ch; }
+  .stats { display: flex; flex-wrap: wrap; gap: 8px 32px; margin: 0 0 14px; }
+  .stats b { display: block; font-size: 22px; font-weight: 600; line-height: 1.25; }
+  .stats span { color: var(--muted); }
+  .row { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 10px; }
+  button { font: inherit; padding: 5px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); color: var(--text); cursor: pointer; }
+  button[aria-pressed="true"] { border-color: var(--price); box-shadow: inset 0 0 0 1px var(--price); }
+  button:disabled { opacity: .4; cursor: default; }
+  .gap { flex: 1; }
+  section { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px; margin-bottom: 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 18px; color: var(--muted); margin-bottom: 8px; }
+  .legend i { display: inline-block; margin-right: 6px; vertical-align: middle; }
+  .k-line { width: 16px; height: 2px; background: var(--price); }
+  .k-band { width: 16px; height: 10px; background: var(--band); border: solid var(--band-edge); border-width: 1px 0; }
+  .k-up, .k-down { border: 6px solid transparent; }
+  .k-up { border-bottom: 10px solid var(--strong); border-top: 0; }
+  .k-down { border-top: 10px solid var(--weak); border-bottom: 0; }
+  .big { position: relative; height: 430px; }
+  .small { position: relative; height: 130px; }
+  .table { overflow-x: auto; }
+  table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums; }
+  th, td { padding: 4px 10px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  th:first-child, td:first-child, th:last-child, td:last-child { text-align: left; }
+  summary { cursor: pointer; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Bitcoin price and expected range</h1>
+  <p>Each day's band is the high and low that were expected at the previous day's close. They are averages, not limits, so the price often goes past them.</p>
+  <div class="stats" id="stats"></div>
+  <div class="row" id="controls"></div>
+  <section>
+    <div class="legend">
+      <span><i class="k-line"></i>Close</span>
+      <span><i class="k-band"></i>Expected low to high</span>
+      <span><i class="k-up"></i>Second close in a row above the band</span>
+      <span><i class="k-down"></i>Close below a narrow band</span>
+    </div>
+    <div class="big"><canvas id="price" role="img" aria-label="Bitcoin close with the expected high and low band"></canvas></div>
+  </section>
+  <section>
+    <h2>Expected range for the day, % from low to high</h2>
+    <div class="small"><canvas id="width" role="img" aria-label="Width of the expected band in percent"></canvas></div>
+  </section>
+  <p>The triangles are patterns to watch, not signals. They looked useful on Bitcoin's past but did not hold up on other coins.</p>
+  <section>
+    <details><summary>Last 30 days as a table</summary><div class="table"><table id="table"></table></div></details>
+  </section>
+</main>
+<script>/*CHART_JS*/</script>
+<script>
+const data = /*DATA*/null;
+const count = data.days.length;
+const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+const money = (x) => x == null ? '–' : '$' + Math.round(x).toLocaleString('en-US');
+const nice = (day) => new Date(day + 'T00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+const element = (tag, text) => { const e = document.createElement(tag); e.textContent = text; return e; };
+
+let span = 182, end = count - 1;
+
+const last = count - 1;
+[[money(data.band_high[last]), `expected high, ${nice(data.days[last])}`],
+ [money(data.band_low[last]), `expected low, ${nice(data.days[last])}`],
+ [money(data.close[last - 1]), `close, ${nice(data.days[last - 1])}`],
+ [data.inside + '%', 'of closes landed inside their band'],
+].forEach(([value, label]) => {
+  const box = document.createElement('div');
+  box.append(element('b', value), element('span', label));
+  document.getElementById('stats').append(box);
+});
+
+// The hairline that both charts share.
+let hovered = null;
+const hairline = {
+  id: 'hairline',
+  afterDatasetsDraw(chart) {
+    if (hovered === null) return;
+    const x = chart.scales.x.getPixelForValue(hovered), { top, bottom, left, right } = chart.chartArea;
+    if (x < left || x > right) return;
+    chart.ctx.save();
+    chart.ctx.strokeStyle = css('--muted');
+    chart.ctx.beginPath(); chart.ctx.moveTo(x, top); chart.ctx.lineTo(x, bottom); chart.ctx.stroke();
+    chart.ctx.restore();
+  },
+};
+
+const marks = (flags, place) => flags.map((on, i) => on ? place(i) : null);
+const line = (label, values, extra) => ({ label, data: values, borderWidth: 2, pointRadius: 0, pointHitRadius: 0, ...extra });
+const rows = {
+  Close: (i) => money(data.close[i]),
+  'Expected high': (i) => `${money(data.band_high[i])} (was ${money(data.day_high[i])})`,
+  'Expected low': (i) => `${money(data.band_low[i])} (was ${money(data.day_low[i])})`,
+};
+const options = (yTicks, tooltip) => ({
+  responsive: true, maintainAspectRatio: false, animation: false,
+  layout: { autoPadding: false, padding: { top: 8, right: 14 } }, // Keeps both charts' dates lined up.
+  interaction: { mode: 'index', intersect: false },
+  onHover: (_, items) => { const at = items.length ? items[0].index : null; point(at); },
+  plugins: { legend: { display: false }, tooltip: { displayColors: false, ...tooltip } },
+  scales: {
+    x: { ticks: { maxTicksLimit: 8, maxRotation: 0, callback(v) { return nice(data.days[v]); } }, grid: { display: false } },
+    y: { afterFit: (s) => { s.width = 72; }, ticks: { maxTicksLimit: 7, callback: yTicks } },
+  },
+});
+
+const price = new Chart(document.getElementById('price'), {
+  type: 'line', plugins: [hairline],
+  data: { labels: data.days, datasets: [
+    line('Strong', marks(data.strong, (i) => data.band_low[i] * 0.985), { showLine: false, pointStyle: 'triangle', role: '--strong' }),
+    line('Weak', marks(data.weak, (i) => data.band_high[i] * 1.015), { showLine: false, pointStyle: 'triangle', rotation: 180, role: '--weak' }),
+    line('Close', data.close, { role: '--price' }),
+    line('Expected high', data.band_high, { borderWidth: 1, fill: '+1', role: '--band-edge' }),
+    line('Expected low', data.band_low, { borderWidth: 1, role: '--band-edge' }),
+  ] },
+  options: options((v) => money(v), {
+    filter: (item) => item.dataset.label in rows,
+    callbacks: {
+      title: (items) => items.length ? nice(data.days[items[0].dataIndex]) : '',
+      label: (item) => `${item.dataset.label}: ${rows[item.dataset.label](item.dataIndex)}`,
+      footer: (items) => {
+        const i = items.length ? items[0].dataIndex : -1;
+        return data.strong[i] ? 'Second close in a row above the band' : data.weak[i] ? 'Close below a narrow band' : '';
+      },
+    },
+  }),
+});
+const width = new Chart(document.getElementById('width'), {
+  type: 'line', plugins: [hairline],
+  data: { labels: data.days, datasets: [line('Expected range', data.width, { role: '--price' })] },
+  options: options((v) => v + '%', { callbacks: {
+    title: (items) => items.length ? nice(data.days[items[0].dataIndex]) : '',
+    label: (item) => `Expected range: ${item.parsed.y.toFixed(1)}%`,
+  } }),
+});
+
+function draw() {
+  for (const chart of [price, width]) {
+    for (const set of chart.data.datasets) {
+      set.borderColor = css(set.role);
+      set.backgroundColor = css(set.fill ? '--band' : set.role);
+      if (set.pointStyle === 'triangle') {
+        set.pointRadius = span > 800 ? 4 : 7;
+        set.borderColor = css('--surface');
+        set.borderWidth = 1;
+      }
+    }
+    const { x, y } = chart.options.scales;
+    x.min = Math.max(0, end - span + 1); x.max = end;
+    for (const axis of [x, y]) { axis.ticks.color = css('--muted'); axis.border = { color: css('--line') }; }
+    y.grid = { color: css('--line') };
+    chart.update();
+  }
+}
+
+function point(at) {
+  if (at === hovered) return;
+  hovered = at;
+  for (const chart of [price, width]) chart.draw();
+}
+
+const controls = document.getElementById('controls');
+const spans = [['3 months', 91], ['6 months', 182], ['1 year', 365], ['3 years', 1095], ['All', count]];
+const spanButtons = spans.map(([label, days]) => {
+  const b = element('button', label);
+  b.onclick = () => { span = days; end = Math.max(end, Math.min(count - 1, span - 1)); refresh(); };
+  return b;
+});
+const step = (label, way) => {
+  const b = element('button', label);
+  b.onclick = () => { end = Math.min(count - 1, Math.max(Math.min(span, count) - 1, end + way * Math.round(span / 2))); refresh(); };
+  return b;
+};
+const earlier = step('← Earlier', -1), later = step('Later →', 1), gap = document.createElement('div');
+gap.className = 'gap';
+controls.append(...spanButtons, gap, earlier, later);
+
+function refresh() {
+  spanButtons.forEach((b, i) => b.setAttribute('aria-pressed', spans[i][1] === span));
+  earlier.disabled = end - span + 1 <= 0;
+  later.disabled = end >= count - 1;
+  // Years of growth need a log scale, or the early ones look flat.
+  price.options.scales.y.type = span > 1000 ? 'logarithmic' : 'linear';
+  price.options.scales.y.title = { display: span > 1000, text: 'log scale', color: css('--muted') };
+  draw();
+}
+
+const table = document.getElementById('table');
+const addRow = (tag, cells) => { const tr = document.createElement('tr'); tr.append(...cells.map((c) => element(tag, c))); table.append(tr); };
+addRow('th', ['Day', 'Close', 'Expected high', 'Actual high', 'Expected low', 'Actual low', 'Expected range', 'Pattern']);
+for (let i = last; i > last - 30; i--) {
+  addRow('td', [nice(data.days[i]), money(data.close[i]), money(data.band_high[i]), money(data.day_high[i]), money(data.band_low[i]),
+    money(data.day_low[i]), data.width[i].toFixed(1) + '%', data.strong[i] ? 'Second close above' : data.weak[i] ? 'Below narrow band' : '']);
+}
+
+for (const canvas of document.querySelectorAll('canvas')) canvas.addEventListener('mouseleave', () => point(null));
+matchMedia('(prefers-color-scheme: dark)').addEventListener('change', refresh);
+refresh();
+</script>
+</body>
+</html>

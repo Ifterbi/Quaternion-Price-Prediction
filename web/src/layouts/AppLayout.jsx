@@ -11,7 +11,7 @@ export default function AppLayout() {
   const openAsset = (next) => {
     setAsset(next);
     // Only the chart pages show an asset, so go to one if needed.
-    if (!['/dashboard', '/oscillator'].includes(pathname)) navigate('/dashboard');
+    if (!['/dashboard', '/oscillator', '/rules', '/risk'].includes(pathname)) navigate('/dashboard');
   };
 
   return (

@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { useOutletContext } from 'react-router-dom';
 import { Check, Plus } from 'lucide-react';
 import AssetView from '../components/AssetView';
+import BandLegend from '../components/BandLegend';
 import PriceChart from '../components/PriceChart';
 import Stats from '../components/Stats';
 import ZoneLegend from '../components/ZoneLegend';
@@ -23,6 +24,8 @@ export default function Dashboard() {
   const [picked, setPicked] = useState(null);
   const [showBaseline, setShowBaseline] = useState(false);
   const [showZones, setShowZones] = useState(false);
+  const [showBands, setShowBands] = useState(true);
+  const [showMarkers, setShowMarkers] = useState(true);
 
   const first = defaultModel(predictors, active.primary);
   const slots = picked ?? MODEL_COLORS.map((_, i) => (i === 0 ? first ?? null : null));
@@ -46,6 +49,9 @@ export default function Dashboard() {
   [data, slotKey]);
   const signal = useMemo(() => data && readSignals(data.signals, data.dates.length), [data]);
 
+  // Missing when the asset has under about two years of prices.
+  const bands = data?.bands ?? null;
+  const markers = showMarkers ? bands : null;
   const current = data?.ticker === asset.symbol ? data : null;
   const results = Object.fromEntries((current?.model_predictions ?? []).map((m) => [m.name, m]));
   const main = results[selected[0]];
@@ -64,18 +70,28 @@ export default function Dashboard() {
           onRetry={retry}
           toggles={[
             { name: 'Baseline', on: showBaseline, set: setShowBaseline },
+            ...(bands ? [
+              { name: 'Bands', on: showBands, set: setShowBands },
+              { name: 'Markers', on: showMarkers, set: setShowMarkers },
+            ] : []),
             ...(signal ? [{ name: 'Signals', on: showZones, set: setShowZones }] : []),
           ]}
           columns={[
             ...lines.map((l) => ({ name: l.name, valueAt: (i) => formatPrice(l.prices[i], data.ticker) })),
             { name: 'Baseline', valueAt: (i) => formatPrice(data.baseline.predicted_prices[i], data.ticker) },
+            ...(bands ? [
+              { name: 'Expected high', valueAt: (i) => formatPrice(bands.high[i], data.ticker) },
+              { name: 'Expected low', valueAt: (i) => formatPrice(bands.low[i], data.ticker) },
+              { name: 'Marker', valueAt: (i) => (bands.above.includes(i) ? '▲' : bands.below.includes(i) ? '▼' : '') },
+            ] : []),
           ]}
         >
           {(view) => (
             <>
               <div className="chart-frame">
-                <PriceChart data={data} lines={lines} showBaseline={showBaseline} zones={showZones ? signal?.zones : null} {...view} />
+                <PriceChart data={data} lines={lines} showBaseline={showBaseline} zones={showZones ? signal?.zones : null} bands={showBands ? bands : null} markers={markers} {...view} />
               </div>
+              {bands && (showBands || showMarkers) && <BandLegend bands={showBands} markers={showMarkers} />}
               {showZones && signal && <ZoneLegend />}
             </>
           )}

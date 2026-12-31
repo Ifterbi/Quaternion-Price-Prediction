@@ -16,9 +16,15 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+import pandas as pd
 
 import api
 import config
+from price_bounds import forecast_bounds
+from risk_plan import likely_range
+from test_range_verdict import make_candles
 
 
 class Prices(unittest.TestCase):
@@ -34,6 +40,152 @@ class Prices(unittest.TestCase):
             api._fetch_prices()
         self.assertEqual(fetch.call_args.kwargs["ticker_primary"], config.TICKER_PRIMARY)
         self.assertEqual(fetch.call_args.kwargs["ticker_fallback"], config.TICKER_FALLBACK)
+
+
+class PriceBands(unittest.TestCase):
+    """The expected high and low sent with the price chart."""
+
+    def bands(self, days=900, start="2023-01-01"):
+        candles = make_candles(days)
+        candles.index = pd.date_range(start, periods=days)
+        return candles, candles.index[-200:], api._price_bands(candles, candles.index[-200:])
+
+    def test_one_value_per_charted_day_forecast_the_day_before(self):
+        candles, index, bands = self.bands()
+        made = forecast_bounds(candles, weekday=True)
+        for side in ("high", "low"):
+            self.assertEqual(len(bands[side]), 200)
+            self.assertIsNone(bands[side][0])  # Too little history yet.
+            self.assertAlmostEqual(bands[side][100], made[side].iloc[-101], places=3)
+
+    def test_markers_match_the_prices(self):
+        candles, index, bands = self.bands()
+        close = candles["Close"].iloc[-200:].to_numpy()
+        self.assertTrue(bands["above"] and bands["below"])
+        for i in bands["above"]:
+            self.assertGreater(close[i], bands["high"][i])
+        for i in bands["below"]:
+            self.assertLess(close[i], bands["low"][i])
+
+    def test_an_unfinished_day_has_a_band_but_no_marker(self):
+        _, index, bands = self.bands()
+        day = bands["below"][-1]
+        with mock.patch.object(api.pd.Timestamp, "now", return_value=index[day].tz_localize("UTC") + pd.Timedelta(hours=9)):
+            _, _, live = self.bands()
+        self.assertNotIn(day, live["below"])
+        self.assertEqual(live["below"], bands["below"][:-1])
+        self.assertIsNotNone(live["low"][day])
+
+    def test_no_bands_without_enough_history(self):
+        self.assertIsNone(self.bands(days=500)[2])
+
+
+class Rules(unittest.TestCase):
+    """The trading rules sent to the Rules page."""
+
+    def reply(self, days, start="2023-01-01"):
+        candles = make_candles(days)
+        candles.index = pd.date_range(start, periods=days)
+        with mock.patch.object(api, "_fetch_prices", return_value=candles):
+            return candles, asyncio.run(api.get_rules("BTC-USD"))
+
+    def test_every_rule_covers_every_charted_day(self):
+        candles, body = self.reply(700)
+        days = len(body["dates"])
+        self.assertEqual(body["dates"][-1], str(candles.index[-1].date()))
+        self.assertEqual([r["key"] for r in body["rules"]], [r.key for r in api.RULES])
+        for r in body["rules"]:
+            self.assertEqual({days}, {len(r["positions"]), *(len(line["prices"]) for line in r["lines"])})
+            self.assertTrue(set(r["positions"]) <= {-1, 0, 1})
+        json.dumps(body, allow_nan=False)
+
+    def test_holding_figures_match_the_prices(self):
+        candles, body = self.reply(700)
+        close = candles["Close"].iloc[-len(body["dates"]):]
+        growth = (close.iloc[-1] / close.iloc[0] * 0.999) ** (365 / (len(close) - 1)) - 1
+        self.assertAlmostEqual(body["holding"]["yearly_return"], growth * 100, delta=0.1)
+
+    def test_an_unfinished_day_is_left_out(self):
+        today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+        _, body = self.reply(700, start=today - pd.Timedelta(days=699))
+        self.assertEqual(body["dates"][-1], str((today - pd.Timedelta(days=1)).date()))
+
+    def test_too_little_history_is_explained(self):
+        _, reply = self.reply(300)
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("over a year", json.loads(reply.body)["error"])
+
+
+class RulesOscillator(unittest.TestCase):
+    """The biquaternion oscillator sent to the Signals page."""
+
+    def test_trades_and_results_follow_the_oscillator(self):
+        candles = make_candles(300)
+        candles.index = pd.date_range("2023-01-01", periods=300)
+        oscillator = pd.Series([0.5] * 50 + [0.0] * 20 + [-0.5] * 30, index=candles.index[-100:])
+        with mock.patch.object(api, "_fetch_prices", return_value=candles), \
+                mock.patch.object(api, "live_oscillator", return_value=oscillator):
+            body = api.get_rules_oscillator("BTC-USD")
+        json.dumps(body, allow_nan=False)
+        self.assertEqual(body["positions"], [1] * 70 + [-1] * 30)
+        self.assertEqual({len(body[k]) for k in ("dates", "actual_prices", "positions")}, {100})
+        self.assertEqual([body["results"][k]["trades"] for k in ("both", "long", "hold")], [2, 1, 1])
+
+    def test_an_asset_it_was_not_trained_for_is_explained(self):
+        with mock.patch.object(api, "_fetch_prices", return_value=make_candles(300)):
+            reply = api.get_rules_oscillator("AAPL")
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("only trained for", json.loads(reply.body)["error"])
+
+
+class AnomalyOscillator(unittest.TestCase):
+    """The anomaly oscillator sent to the Signals page."""
+
+    def test_trades_close_after_five_quiet_days(self):
+        candles = make_candles(300)
+        candles.index = pd.date_range("2023-01-01", periods=300)
+        signals = pd.DataFrame({"sized": [0.5] + [0.0] * 9, "anomaly": 0.25, "move": 4.0, "size": 1.1},
+                               index=candles.index[-10:])
+        with mock.patch.object(api, "_fetch_prices", return_value=candles), \
+                mock.patch.object(api.momentum_sizing, "live_signals", return_value=signals):
+            body = api.get_anomaly_oscillator("ETH-USD")
+        json.dumps(body, allow_nan=False)
+        self.assertEqual(body["positions"], [1] * 5 + [0] * 5)
+        self.assertEqual(body["anomaly"], [25.0] * 10)
+        self.assertEqual((body["expected_move"], body["against_usual"]), ([4.0] * 10, [1.1] * 10))
+        self.assertEqual(len(body["dates"]), 10)
+
+    def test_an_asset_it_was_not_trained_for_is_explained(self):
+        with mock.patch.object(api, "_fetch_prices", return_value=make_candles(300)):
+            reply = api.get_anomaly_oscillator("AAPL")
+        self.assertEqual(reply.status_code, 409)
+        self.assertIn("only trained for", json.loads(reply.body)["error"])
+
+
+class Risk(unittest.TestCase):
+    """The likely range and trend rule sent to the Risk page."""
+
+    def reply(self, days):
+        candles = make_candles(days)
+        candles.index = pd.date_range("2022-01-01", periods=days)  # All in the past.
+        with mock.patch.object(api, "_fetch_prices", return_value=candles):
+            return candles, api.get_risk("BTC-USD")
+
+    def test_ranges_belong_to_the_right_days(self):
+        candles, body = self.reply(1100)
+        json.dumps(body, allow_nan=False)
+        edges = likely_range(candles)
+        self.assertEqual(body["dates"][-1], str(candles.index[-1].date()))
+        self.assertAlmostEqual(body["ahead"]["day"]["high"], edges["high"].iloc[-1], places=3)
+        self.assertAlmostEqual(body["range"]["high"][-1], edges["high"].iloc[-2], places=3)
+        lengths = {len(x) for x in (body["dates"], body["average"], body["positions"], *body["range"].values())}
+        self.assertEqual(len(lengths), 1)
+        for held, price, average in zip(body["positions"], body["actual_prices"], body["average"]):
+            self.assertEqual(held, int(price > average))
+
+    def test_too_little_history_is_explained(self):
+        _, reply = self.reply(600)
+        self.assertEqual(reply.status_code, 409)
 
 
 class TrainingTicker(unittest.TestCase):
